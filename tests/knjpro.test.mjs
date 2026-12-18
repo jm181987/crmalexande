@@ -29,3 +29,16 @@ test('QR PNG uses binary response',async()=>{
  }});
  assert.deepEqual(new Uint8Array(await client.qr('123','png')),new Uint8Array([137,80,78,71]));
 });
+import {validateSettingsPatch,validateConfig} from '../server/knjpro.js';
+test('settings patch whitelist drops unknown fields',()=>{
+ assert.deepEqual(validateSettingsPatch({ai_enabled:true,evil:1,conversation_settings:{memoryEnabled:true,hack:true,followupHours:24}}),
+  {ai_enabled:true,conversation_settings:{memoryEnabled:true,followupHours:24}});
+ assert.throws(()=>validateSettingsPatch({ai_enabled:'yes'}));
+ assert.throws(()=>validateSettingsPatch({}));
+});
+test('config requires confirmation and valid ids/token',()=>{
+ assert.throws(()=>validateConfig({enabled:true}));
+ assert.throws(()=>validateConfig({confirm:true,instance_id:'x'}));
+ assert.throws(()=>validateConfig({confirm:true,api_token:'short'}));
+ assert.equal(validateConfig({confirm:true,instance_id:'123',enabled:true}).instance_id,'123');
+});
