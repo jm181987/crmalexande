@@ -1,5 +1,6 @@
 import {registerDashboardPdf} from './dashboard-pdf.js';
 import {registerBuilderbot,registerBuilderbotWebhook} from './builderbot.js';
+import {registerKnjproAdmin} from './knjpro-admin.js';
 import {registerSendgridSettings} from './sendgrid-settings.js';
 import {registerTelegramSettings,notifyTelegram} from './telegram-settings.js';
 import {registerEmailImageRoutes} from './email-images.js';
@@ -975,6 +976,7 @@ registerEmailImageRoutes(app,auth);
 registerSendgridSettings(app,auth);
 registerTelegramSettings(app,auth);
 registerBuilderbot(app,auth);
+registerKnjproAdmin(app,auth);
 registerAiReceptionRoutes(app,auth);
 registerInventoryRoutes(app,auth);
 app.use('/api',(req,res)=>res.status(404).json({error:'API route not found'}));
