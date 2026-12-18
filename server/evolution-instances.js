@@ -342,7 +342,7 @@ export function registerEvolutionInstances(app,auth){
  app.post('/api/conversations/:id/evolution-send',auth,safe(async(req,res)=>{
   let activeProvider='evolution';
   try{const r=await query('SELECT provider FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[req.user.company_id]);activeProvider=r.rows[0]?.provider||'evolution'}catch(e){if(e.code!=='42P01'||!/crm_whatsapp_provider_settings/.test(String(e.message||'')))throw e}
-  if(activeProvider==='builderbot')return res.status(409).json({error:'Evolution API no es el proveedor activo. Usá Sistema IA 2.'});
+  if(activeProvider!=='evolution')return res.status(409).json({error:'Evolution API no es el proveedor activo.'});
  const body=req.body?.body;if(typeof body!=='string'||!body.trim()||body.length>4096)return res.status(400).json({error:'Invalid message'});
  const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
  const c=await query("SELECT external_id FROM conversations WHERE id=$1 AND company_id=$2 AND channel='whatsapp'"+(req.user.role==='agent'?' AND assignee_id=$3':''),args);if(!c.rowCount)return res.sendStatus(404);

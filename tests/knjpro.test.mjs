@@ -42,3 +42,98 @@ test('config requires confirmation and valid ids/token',()=>{
  assert.throws(()=>validateConfig({confirm:true,api_token:'short'}));
  assert.equal(validateConfig({confirm:true,instance_id:'123',enabled:true}).instance_id,'123');
 });
+
+import {createHmac} from 'node:crypto';
+import {validateMessage, validateWebhookConfig, verifyKnjproSignature, normalizeKnjproWebhook} from '../server/knjpro.js';
+
+test('sendMessage posts documented payload and returns sent status', async () => {
+ const client = createKnjproClient({token, fetchImpl: async (url, options) => {
+  assert.equal(url, 'https://bots.knjpro.site/api/v1/admin/instances/123/messages');
+  assert.equal(options.method, 'POST');
+  assert.deepEqual(JSON.parse(options.body), {to: '59894920949', type: 'text', text: 'Hola'});
+  return new Response(JSON.stringify({data: {id: 55, instance_id: 123, to: '59894920949', type: 'text', status: 'sent', created_at: '2026-12-18T00:00:00Z'}}), {status: 201});
+ }});
+ const sent = await client.sendMessage('123', {to: '+59894920949', type: 'text', text: ' Hola '});
+ assert.equal(sent.data.status, 'sent');
+ assert.equal(sent.data.id, 55);
+});
+test('sendMessage validates media and rejects invalid input without network', async () => {
+ const client = createKnjproClient({token, fetchImpl: async (url, options) => {
+  assert.deepEqual(JSON.parse(options.body), {to: '59894920949', type: 'document', media_url: 'https://example.com/a.pdf', filename: 'a.pdf', mimetype: 'application/pdf'});
+  return new Response(JSON.stringify({data: {id: 56, status: 'sent'}}), {status: 201});
+ }});
+ await client.sendMessage('123', {to: '59894920949', type: 'document', media_url: 'https://example.com/a.pdf', filename: 'a.pdf', mimetype: 'application/pdf'});
+ assert.throws(() => validateMessage({to: '123', type: 'text', text: 'x'}));
+ assert.throws(() => validateMessage({to: '59894920949', type: 'text', text: '  '}));
+ assert.throws(() => validateMessage({to: '59894920949', type: 'image', media_url: 'http://example.com/a.png'}));
+ assert.throws(() => validateMessage({to: '59894920949', type: 'video', media_url: 'https://example.com/a.mp4'}));
+});
+test('message and conversation reads use documented endpoints', async () => {
+ const urls = [];
+ const client = createKnjproClient({token, fetchImpl: async url => {
+  urls.push(url);
+  return new Response(JSON.stringify({data: []}));
+ }});
+ await client.getMessage('123', '55');
+ await client.listConversations('123', {limit: 10});
+ await client.listConversationMessages('123', '+59894920949', {limit: 10});
+ assert.deepEqual(urls, [
+  'https://bots.knjpro.site/api/v1/admin/instances/123/messages/55',
+  'https://bots.knjpro.site/api/v1/admin/instances/123/conversations?limit=10',
+  'https://bots.knjpro.site/api/v1/admin/instances/123/conversations/59894920949/messages?limit=10'
+ ]);
+ assert.throws(() => client.getMessage('123', '../55'));
+});
+test('webhook config get/set/delete', async () => {
+ const calls = [];
+ const client = createKnjproClient({token, fetchImpl: async (url, options) => {
+  calls.push([options.method, url, options.body ? JSON.parse(options.body) : null]);
+  if (options.method === 'DELETE') return new Response(null, {status: 204});
+  return new Response(JSON.stringify({data: {url: 'https://crm.example.com/api/webhooks/knjpro', events: ['message.received', 'message.status'], enabled: true}}));
+ }});
+ await client.getWebhook('123');
+ await client.setWebhook('123', {url: 'https://crm.example.com/api/webhooks/knjpro', secret: 's'.repeat(32)});
+ const deleted = await client.deleteWebhook('123');
+ assert.equal(deleted.data, null);
+ assert.equal(calls[1][0], 'PUT');
+ assert.deepEqual(calls[1][2].events, ['message.received', 'message.status']);
+ assert.equal(calls[2][0], 'DELETE');
+ assert.throws(() => validateWebhookConfig({url: 'http://crm.example.com/hook', secret: 's'.repeat(32)}));
+ assert.throws(() => validateWebhookConfig({url: 'https://crm.example.com/hook', secret: 'short'}));
+ assert.throws(() => validateWebhookConfig({url: 'https://crm.example.com/hook', secret: 's'.repeat(32), events: ['other']}));
+});
+test('webhook signature verifies HMAC over raw body only', () => {
+ const secret = 'webhook-secret-0123456789';
+ const raw = Buffer.from(JSON.stringify({event: 'message.received', instance_id: 123}));
+ const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
+ assert.equal(verifyKnjproSignature(secret, raw, signature), true);
+ assert.equal(verifyKnjproSignature(secret, Buffer.from(raw.toString() + ' '), signature), false);
+ assert.equal(verifyKnjproSignature('other-secret-0123456789', raw, signature), false);
+ assert.equal(verifyKnjproSignature(secret, raw, 'sha256=xyz'), false);
+ assert.equal(verifyKnjproSignature(secret, raw, undefined), false);
+ assert.equal(verifyKnjproSignature('', raw, signature), false);
+});
+test('webhook payload normalization and idempotency key inputs', () => {
+ const payload = {event: 'message.received', instance_id: 123, company_id: 7,
+  message: {id: 900, contact: '59894920949', direction: 'inbound', body: 'Hola', type: 'text', status: 'received', created_at: '2026-12-18T00:00:00Z'}};
+ const event = normalizeKnjproWebhook(payload);
+ assert.equal(event.phone, '59894920949');
+ assert.equal(event.direction, 'inbound');
+ assert.equal(event.message_id, '900');
+ // Same message.id always maps to the same external_id, so a redelivery is a
+ // no-op against the unique external_id index.
+ assert.equal('knjpro:' + event.instance_id + ':' + event.message_id, 'knjpro:123:900');
+ const status = normalizeKnjproWebhook({event: 'message.status', instance_id: 123,
+  message: {id: 55, contact: '59894920949', direction: 'outbound', body: 'Hola', type: 'text', status: 'delivered'}});
+ assert.equal(status.status, 'delivered');
+ assert.equal(normalizeKnjproWebhook({event: 'other', instance_id: 123, message: {id: 1}}), null);
+ assert.equal(normalizeKnjproWebhook({event: 'message.received', instance_id: 'x', message: {id: 1, contact: '59894920949'}}), null);
+ assert.equal(normalizeKnjproWebhook({event: 'message.received', instance_id: 123, message: {contact: '59894920949'}}), null);
+});
+test('config accepts webhook fields with validation', () => {
+ const v = validateConfig({confirm: true, instance_id: '123', enabled: true,
+  webhook_url: 'https://crm.example.com/api/webhooks/knjpro', webhook_secret: 's'.repeat(32)});
+ assert.equal(v.webhook_url, 'https://crm.example.com/api/webhooks/knjpro');
+ assert.throws(() => validateConfig({confirm: true, webhook_url: 'http://crm.example.com/hook'}));
+ assert.throws(() => validateConfig({confirm: true, webhook_secret: 'short'}));
+});

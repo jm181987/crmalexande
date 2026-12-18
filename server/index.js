@@ -1,6 +1,7 @@
 import {registerDashboardPdf} from './dashboard-pdf.js';
 import {registerBuilderbot,registerBuilderbotWebhook} from './builderbot.js';
 import {registerKnjproAdmin} from './knjpro-admin.js';
+import {registerKnjproWebhook,registerKnjproSend} from './knjpro-messaging.js';
 import {registerSendgridSettings} from './sendgrid-settings.js';
 import {registerTelegramSettings,notifyTelegram} from './telegram-settings.js';
 import {registerEmailImageRoutes} from './email-images.js';
@@ -31,9 +32,10 @@ import {isValidUserEmail} from './user-validation.js';
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
-app.disable('x-powered-by');app.use(helmet({contentSecurityPolicy:false}));app.use('/api/webhooks/whatsapp',express.raw({type:'application/json',limit:'1mb'}));registerSendgridEvents(app);app.use('/api/inventory-images/upload',express.json({limit:'4mb'}));app.use('/api/email-images/upload',express.json({limit:'4mb'}));app.use('/api/builderbot/assistant/files',express.json({limit:'4mb'}));app.use(/^\/api\/conversations\/[^/]+\/evolution-media$/,express.json({limit:'12mb'}));app.use(express.json({limit:'1mb'}));app.use(cookieParser());
+app.disable('x-powered-by');app.use(helmet({contentSecurityPolicy:false}));app.use('/api/webhooks/whatsapp',express.raw({type:'application/json',limit:'1mb'}));app.use('/api/webhooks/knjpro',express.raw({type:'application/json',limit:'1mb'}));registerSendgridEvents(app);app.use('/api/inventory-images/upload',express.json({limit:'4mb'}));app.use('/api/email-images/upload',express.json({limit:'4mb'}));app.use('/api/builderbot/assistant/files',express.json({limit:'4mb'}));app.use(/^\/api\/conversations\/[^/]+\/evolution-media$/,express.json({limit:'12mb'}));app.use(express.json({limit:'1mb'}));app.use(cookieParser());
 // Webhook is public to the provider; its own token validation is the only authentication.
 registerBuilderbotWebhook(app);
+registerKnjproWebhook(app);
 if(process.env.APP_ORIGIN)app.use(cors({origin:process.env.APP_ORIGIN,credentials:true}));
 // Per-process request budget: protects API and database without throttling static assets.
 const requestBuckets=new Map();
@@ -977,6 +979,7 @@ registerSendgridSettings(app,auth);
 registerTelegramSettings(app,auth);
 registerBuilderbot(app,auth);
 registerKnjproAdmin(app,auth);
+registerKnjproSend(app,auth);
 registerAiReceptionRoutes(app,auth);
 registerInventoryRoutes(app,auth);
 app.use('/api',(req,res)=>res.status(404).json({error:'API route not found'}));
