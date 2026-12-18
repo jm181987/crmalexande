@@ -25,8 +25,12 @@ export function registerKnjproAdmin(app, auth) {
     }
   });
   route('get','/status',async (client,instance,req,res)=>res.json(await client.instance(instance)));
-  route('get','/qr',async (client,instance,req,res)=>res.json(await client.qr(instance)));
-  route('get','/settings',async (client,instance,req,res)=>res.json(await client.settings(instance)));
+  route('get','/qr',async (client,instance,req,res)=>res.type('png').send(Buffer.from(await client.qr(instance, 'png'))));
+  route('get','/settings',async (client,instance,req,res)=>{
+    const bot = process.env.KNJPRO_BOT_ID;
+    if (!/^[1-9][0-9]{0,17}$/.test(bot || '')) return res.status(503).json({error:'KNJ bot not configured'});
+    res.json(await client.settings(bot));
+  });
   // Mutating operations intentionally excluded from this pilot until
   // tenant ownership, CSRF protections and upstream behavior are verified.
 }
