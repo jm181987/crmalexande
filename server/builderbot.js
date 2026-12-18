@@ -1,5 +1,7 @@
 import {createCipheriv,createDecipheriv,createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {query} from './db.js';
+import {knjproMessagingStatus,knjproCompanyConfig,knjproMessagingReady} from './knjpro-messaging.js';
+import {createKnjproClient} from './knjpro.js';
 const base='https://app.builderbot.cloud/api/v2/';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const uuid=s=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
@@ -52,12 +54,17 @@ export function registerBuilderbot(app,auth){
   try{row=await query('SELECT provider,updated_at FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(!missingProviderTable(e))throw e;migration_required=true}
   const bot=await query('SELECT bot_id FROM public.crm_builderbot_settings WHERE company_id=$1',[req.user.company_id]);
   const instances=await query("SELECT count(*)::int AS total FROM public.crm_evolution_instances WHERE company_id=$1 AND status <> 'deleted'",[req.user.company_id]);
-  res.json({provider:row.rows[0]?.provider||'evolution',updated_at:row.rows[0]?.updated_at||null,evolution_configured:instances.rows[0].total>0,builderbot_configured:bot.rowCount>0,migration_required});
+  const knjpro=await knjproMessagingStatus(req.user.company_id).catch(()=>({ready:false,webhook_ready:false}));
+  res.json({provider:row.rows[0]?.provider||'evolution',updated_at:row.rows[0]?.updated_at||null,evolution_configured:instances.rows[0].total>0,builderbot_configured:bot.rowCount>0,knjpro_configured:knjpro.ready,knjpro_webhook_ready:knjpro.webhook_ready,migration_required});
  }));
  app.put('/api/whatsapp-provider',auth,owner,wrap(async(req,res)=>{
   const provider=req.body?.provider;
-  if(!['evolution','builderbot'].includes(provider))return res.status(400).json({error:'Proveedor inválido'});
-  if(provider==='builderbot'){
+  if(!['evolution','builderbot','knjpro'].includes(provider))return res.status(400).json({error:'Proveedor inválido'});
+  if(provider==='knjpro'){
+   const cfg=await knjproCompanyConfig(req.user.company_id).catch(()=>null);
+   if(!knjproMessagingReady(cfg))return res.status(409).json({error:'KNJ BOT CLOUD no está habilitado o configurado para esta empresa'});
+   try{await createKnjproClient({token:cfg.token}).instance(cfg.instance_id)}catch(e){return res.status(502).json({error:'No se pudo verificar KNJ BOT CLOUD'})}
+  }else if(provider==='builderbot'){
    const cfg=await settings(req.user.company_id);
    try{await remote(cfg,'/settings')}catch(e){return err(res,e)}
   }else{

@@ -1,4 +1,5 @@
 import {query,pool} from './db.js';
+import {selectedWhatsappProvider,knjproMessagingStatus} from './knjpro-messaging.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const manager=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.sendStatus(403);
 const channels=['whatsapp','email'];
@@ -151,10 +152,16 @@ export function registerCampaignDelivery(app,auth){
   const campaign=await query('SELECT id,content,status FROM crm_campaigns WHERE id=$1 AND company_id=$2 AND channel=$3 AND status=$4',[req.params.id,req.user.company_id,channel,'draft']);
   if(!campaign.rowCount)return res.status(409).json({error:'Campaign not found or not in draft'});
   if(!campaign.rows[0].content.trim())return res.status(400).json({error:'Campaign message is empty'});
+  let whatsappInstance=instance_name;
   if(channel==='whatsapp'){
-   if(typeof instance_name!=='string'||!/^crm-[a-z0-9-]{3,50}$/.test(instance_name))return res.status(400).json({error:'Invalid instance'});
-   const inst=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[req.user.company_id,instance_name]);
-   if(!inst.rowCount)return res.status(404).json({error:'Evolution instance not found'});
+   if((await selectedWhatsappProvider(req.user.company_id))==='knjpro'){
+    if(!(await knjproMessagingStatus(req.user.company_id)).ready)return res.status(409).json({error:'KNJ BOT CLOUD no está configurado para esta empresa'});
+    whatsappInstance='knjpro';
+   }else{
+    if(typeof instance_name!=='string'||!/^crm-[a-z0-9-]{3,50}$/.test(instance_name))return res.status(400).json({error:'Invalid instance'});
+    const inst=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[req.user.company_id,instance_name]);
+    if(!inst.rowCount)return res.status(404).json({error:'Evolution instance not found'});
+   }
   }
   const old=await query('SELECT count(*)::int AS count FROM crm_campaign_deliveries WHERE campaign_id=$1',[req.params.id]);
   if(old.rows[0].count)return res.status(409).json({error:'Campaign already prepared'});
@@ -226,18 +233,23 @@ export function registerCampaignDelivery(app,auth){
   const contacts=await query(`SELECT c.id,c.phone,c.email FROM contacts c WHERE c.company_id=$1 AND ( $2 <> 'whatsapp' OR EXISTS (SELECT 1 FROM crm_contact_consents co WHERE co.company_id=c.company_id AND co.contact_id=c.id AND co.channel='whatsapp' AND co.opted_in=true)) AND ($2 <> 'email' OR NOT EXISTS (SELECT 1 FROM crm_contact_consents co WHERE co.company_id=c.company_id AND co.contact_id=c.id AND co.channel='email' AND co.opted_in=false)) AND ($3::text IS NULL OR $3=ANY(c.tags)) AND ($4::text IS NULL OR c.source=$4) AND ($5::int IS NULL OR (c.created_at <= now()-($5::int * interval '1 day') AND NOT EXISTS (SELECT 1 FROM messages m JOIN conversations v ON v.id=m.conversation_id WHERE v.company_id=c.company_id AND v.contact_id=c.id AND m.created_at > now()-($5::int * interval '1 day')))) AND ($6::text IS NULL OR $6=ANY(c.tags)) AND ($7::uuid[] IS NULL OR c.id=ANY($7::uuid[])) AND ($8::boolean=false OR NOT EXISTS (SELECT 1 FROM crm_email_suppressions s WHERE s.company_id=c.company_id AND s.email=lower(c.email))) ORDER BY c.id LIMIT 5000`,[req.user.company_id,channel,manual_email!==null?null:tag,manual_email!==null?null:source,manual_email!==null?null:inactive_days,manual_email!==null?null:interest_tag,targetIds,channel==='email']);
   const eligible=contacts.rows.filter(c=>channel==='whatsapp'?/^\+?\d{8,15}$/.test(String(c.phone||'')):/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(c.email||'')));
   if(!eligible.length)return res.status(409).json({error:'No eligible contacts (check opt-outs, suppressions and email validity)'});
-  await query("UPDATE crm_campaigns SET instance_name=$3,scheduled_at=$4,interval_seconds=$5,filters=$6,status='ready' WHERE id=$1 AND company_id=$2",[req.params.id,req.user.company_id,instance_name,when.toISOString(),interval_seconds,JSON.stringify({tag,source,inactive_days,interest_tag,contact_ids:targetIds})]);
+  await query("UPDATE crm_campaigns SET instance_name=$3,scheduled_at=$4,interval_seconds=$5,filters=$6,status='ready' WHERE id=$1 AND company_id=$2",[req.params.id,req.user.company_id,whatsappInstance,when.toISOString(),interval_seconds,JSON.stringify({tag,source,inactive_days,interest_tag,contact_ids:targetIds})]);
   for(let i=0;i<eligible.length;i++)await query('INSERT INTO crm_campaign_deliveries(company_id,campaign_id,contact_id,due_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[req.user.company_id,req.params.id,eligible[i].id,new Date(when.getTime()+i*interval_seconds*1000).toISOString()]);
   res.json({prepared:eligible.length,channel,automatic_dispatch:false,notice:'Queued, not sent. Worker disabled until explicitly configured.'});
  })];
  app.post('/api/quote-followups/prepare',auth,manager,safe(async(req,res)=>{
-  const {contact_id,instance_name,messages,first_at}=req.body||{};
-  if(!/^[0-9a-f-]{36}$/i.test(String(contact_id||''))||!/^crm-[a-z0-9-]{3,50}$/.test(String(instance_name||''))||!Array.isArray(messages)||messages.length!==3||messages.some(m=>typeof m!=='string'||!m.trim()||m.length>1500))return res.sendStatus(400);
+  const {contact_id,messages,first_at}=req.body||{};
+  let {instance_name}=req.body||{};
+  if(!/^[0-9a-f-]{36}$/i.test(String(contact_id||''))||!Array.isArray(messages)||messages.length!==3||messages.some(m=>typeof m!=='string'||!m.trim()||m.length>1500))return res.sendStatus(400);
+  if((await selectedWhatsappProvider(req.user.company_id))==='knjpro'){
+   if(!(await knjproMessagingStatus(req.user.company_id)).ready)return res.status(409).json({error:'KNJ BOT CLOUD no está configurado para esta empresa'});
+   instance_name='knjpro';
+  }else if(!/^crm-[a-z0-9-]{3,50}$/.test(String(instance_name||'')))return res.sendStatus(400);
   const first=first_at?new Date(first_at):new Date();
   if(!Number.isFinite(first.getTime())||first.getTime()<Date.now()-60000)return res.sendStatus(400);
   const eligible=await query("SELECT c.id FROM contacts c JOIN crm_contact_consents co ON co.company_id=c.company_id AND co.contact_id=c.id AND co.channel='whatsapp' AND co.opted_in=true WHERE c.id=$1 AND c.company_id=$2 AND c.phone IS NOT NULL AND length(regexp_replace(c.phone, '[^0-9]', '', 'g')) BETWEEN 8 AND 15",[contact_id,req.user.company_id]);
   if(!eligible.rowCount)return res.status(409).json({error:'WhatsApp opt-in and phone required'});
-  const instance=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[req.user.company_id,instance_name]);if(!instance.rowCount)return res.sendStatus(404);
+  if(instance_name!=='knjpro'){const instance=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[req.user.company_id,instance_name]);if(!instance.rowCount)return res.sendStatus(404);}
   const existing=await query("SELECT 1 FROM crm_campaign_deliveries d JOIN crm_campaigns c ON c.id=d.campaign_id AND c.company_id=d.company_id WHERE d.company_id=$1 AND d.contact_id=$2 AND c.name LIKE 'Quote follow-up:%' AND d.status IN ('queued','sending') LIMIT 1",[req.user.company_id,contact_id]);if(existing.rowCount)return res.sendStatus(409);
   const queued=[];
   for(const [i,hours] of [24,72,168].entries()){
