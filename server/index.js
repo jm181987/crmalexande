@@ -33,6 +33,7 @@ import {createRequestCounter,routeTemplate} from './request-metrics.js';
 import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
+import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions} from './user-permissions.js';
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
@@ -122,13 +123,14 @@ const auth=asyncRoute(async(req,res,next)=>{
  if(moduleKey&&req.user.role!=='owner'){
   const action=req.method==='GET'||req.method==='HEAD'?'view':req.method==='POST'?'create':req.method==='PATCH'||req.method==='PUT'?'edit':req.method==='DELETE'?'delete':null;
   if(action){
-   const permission=await query('SELECT can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2 AND module_key=$3',[req.user.company_id,req.user.id,moduleKey]);
-   if(!permission.rowCount)return res.status(403).json({error:'Permisos no configurados para este módulo',code:'USER_PERMISSION_DENIED',module:moduleKey,action});
-   if(permission.rowCount){
-    const row=permission.rows[0];
-    const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
-    if(!row['can_'+effectiveAction]||(effectiveAction!=='view'&&!row.can_view))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
-   }
+   // No configured rows (agent created after the one-time backfill, e.g.
+   // Barão) must not lock a company member out of his own chats: role
+   // defaults apply. Configured rows win exactly as saved.
+   let permissionRows=[];
+   try{permissionRows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+   const {permissions}=resolvePermissions(req.user.role,permissionRows);
+   const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
+   if(!permissionAllows(permissions,moduleKey,effectiveAction))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
   }
  }
  tenantContext.enterWith({companyId:req.user.company_id});next();
@@ -609,11 +611,13 @@ app.patch('/api/company',auth,owner,asyncRoute(async(req,res)=>{
  const r=await query('UPDATE companies SET name=$2 WHERE id=$1 RETURNING id,name,created_at',[req.user.company_id,name.trim()]);
  res.json(r.rows[0]);
 }));
-const permissionModules=['dashboard','inventory','conversations','opportunities','contacts','calendar','tasks','ai','automation','campaigns','reviews','reports','settings'];
+const permissionModules=PERMISSION_MODULES;
 const permissionActions=['view','create','edit','delete'];
 app.get('/api/me/permissions',auth,asyncRoute(async(req,res)=>{
- const r=await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id]);
- res.json({permissions:Object.fromEntries(r.rows.map(x=>[x.module_key,{view:x.can_view,create:x.can_create,edit:x.can_edit,delete:x.can_delete}])),role:req.user.role});
+ let rows=[];
+ try{rows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ const {permissions,configured}=resolvePermissions(req.user.role,rows);
+ res.json({permissions,configured,role:req.user.role});
 }));
 app.get('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
  const u=await query('SELECT role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
@@ -650,7 +654,7 @@ app.post('/api/users',auth,owner,asyncRoute(async(req,res)=>{
  if(!valid(email)||email.trim().length>254||!isValidUserEmail(email))return res.status(400).json({error:'Ingresá un correo electrónico válido'});
  if(typeof password!=='string'||password.length<12)return res.status(400).json({error:'La contraseña debe tener al menos 12 caracteres'});
  if(!['owner','manager','agent'].includes(role))return res.status(400).json({error:'Seleccioná un rol válido: usuario, manager u owner'});
- let r;try{r=await query('INSERT INTO users(company_id,name,email,password_hash,role,agent_area,agent_secondary_areas) VALUES($1,$2,lower($3),$4,$5,$6,$7) RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role,role==='agent'?cleanAreaName(agent_area):null,role==='agent'?cleanAreaList(agent_secondary_areas):[]])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});r=await query('INSERT INTO users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role])}void notifyTelegram(req.user.company_id,'security_access','Usuario creado: '+r.rows[0].name+' ('+r.rows[0].email+') · Rol: '+r.rows[0].role);res.status(201).json(r.rows[0]);
+ let r;try{r=await query('INSERT INTO users(company_id,name,email,password_hash,role,agent_area,agent_secondary_areas) VALUES($1,$2,lower($3),$4,$5,$6,$7) RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role,role==='agent'?cleanAreaName(agent_area):null,role==='agent'?cleanAreaList(agent_secondary_areas):[]])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});r=await query('INSERT INTO users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role])}await seedDefaultPermissions(query,req.user.company_id,r.rows[0].id,role);void notifyTelegram(req.user.company_id,'security_access','Usuario creado: '+r.rows[0].name+' ('+r.rows[0].email+') · Rol: '+r.rows[0].role);res.status(201).json(r.rows[0]);
 }));
 app.patch('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
  const {name,email,role,password,agent_area,agent_secondary_areas}=req.body||{};
