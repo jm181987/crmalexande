@@ -1452,3 +1452,5 @@ body,#root{width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .overlay .modal button:disabled{opacity:.6;cursor:not-allowed}
 .overlay .modal .error{color:#b91c1c}
 :root[data-theme="dark"] .overlay .modal .error{color:#fca5a5}
+
+.wa-sender{display:block;font-size:11px;font-weight:700;margin-bottom:3px;color:#146a47}.wa-from-customer .wa-sender{color:#52657e}.wa-from-bot .wa-sender{color:#6d28d9}.wa-from-human .wa-sender{color:#146a47}
