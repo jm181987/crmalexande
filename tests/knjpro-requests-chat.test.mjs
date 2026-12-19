@@ -214,6 +214,9 @@ test('chat queries: other company conversation/cursor invisible, params tenant-s
         ? {rowCount: 1, rows: [{contact_id: 'ct-a', phone: '59894920949', lid: null}]}
         : {rowCount: 0, rows: []};
     }
+    if (s.includes('SELECT v.id FROM conversations')) {
+      return {rowCount: 1, rows: [{id: params[0]}]};
+    }
     if (s.includes('FROM messages m JOIN conversations v') && s.includes('WHERE m.id=$1')) {
       return {rowCount: 0, rows: []}; // foreign cursor not found in this tenant
     }
