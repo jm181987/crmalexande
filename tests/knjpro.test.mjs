@@ -137,3 +137,40 @@ test('config accepts webhook fields with validation', () => {
  assert.throws(() => validateConfig({confirm: true, webhook_url: 'http://crm.example.com/hook'}));
  assert.throws(() => validateConfig({confirm: true, webhook_secret: 'short'}));
 });
+test('config route stays reachable for owner when KNJPRO_ENABLED is off', async () => {
+ process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgres://u:p@127.0.0.1:1/db';
+ delete process.env.KNJPRO_ENABLED;
+ const {registerKnjproAdmin} = await import('../server/knjpro-admin.js');
+ const routes = {};
+ const app = {};
+ for (const m of ['get','put','post','patch','delete'])
+  app[m] = (path, ...handlers) => { routes[m + ' ' + path] = handlers; };
+ const auth = (req, res, next) => next();
+ registerKnjproAdmin(app, auth);
+ async function call(key, user) {
+  const req = {user, body: {}};
+  const res = {statusCode: 200, body: null,
+   set() { return this; },
+   status(c) { this.statusCode = c; return this; },
+   json(b) { this.body = b; return this; },
+   type() { return this; }, send(b) { this.body = b; return this; }};
+  const handlers = routes[key];
+  await new Promise((resolve, reject) => {
+   let i = 0;
+   const next = () => { const h = handlers[i++]; if (!h) return resolve();
+    Promise.resolve(h(req, res, next)).then(() => { if (res.body !== null) resolve(); }, reject); };
+   next(); setTimeout(resolve, 8000);
+  });
+  return res;
+ }
+ const owner = {role: 'owner', company_id: '00000000-0000-0000-0000-000000000001'};
+ const cfg = await call('get /api/knjpro/config', owner);
+ assert.equal(cfg.statusCode, 200);
+ assert.equal(cfg.body.server_enabled, false);
+ assert.ok('db_status' in cfg.body);
+ const status = await call('get /api/knjpro/status', owner);
+ assert.equal(status.statusCode, 404);
+ assert.equal(status.body.code, 'knjpro_disabled');
+ const forbidden = await call('get /api/knjpro/config', {role: 'agent', company_id: owner.company_id});
+ assert.equal(forbidden.statusCode, 403);
+});

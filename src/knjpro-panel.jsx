@@ -24,6 +24,14 @@ const STRINGS = {
     webhookDeleted: 'Webhook eliminado.',
     confirmWebhook: '¿Registrar este webhook en la instancia KNJ?',
     confirmDeleteWebhook: '¿Eliminar el webhook de la instancia KNJ?',
+    serverDisabled: 'KNJPRO_ENABLED no está activo en el servidor: podés cargar y guardar la configuración, pero KNJ no va a funcionar hasta activarlo en las variables de entorno y redesplegar.',
+    forbidden: 'Solo el propietario de la empresa puede configurar KNJ.',
+    loadError: 'No se pudo leer la configuración KNJ del servidor. El formulario queda visible; reintentá en unos segundos.',
+    missingTable: 'Falta aplicar scripts/knjpro.sql en la base de datos.',
+    missingColumns: 'Falta aplicar scripts/knjpro-messaging.sql en la base de datos.',
+    notConfigured: 'KNJ sin configurar: falta instancia o token (cargalos abajo).',
+    companyDisabled: 'KNJ no está habilitado para esta empresa (activalo abajo y guardá).',
+    loading: 'Consultando configuración…',
     webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
   },
   pt: {
@@ -49,6 +57,14 @@ const STRINGS = {
     webhookDeleted: 'Webhook removido.',
     confirmWebhook: 'Registrar este webhook na instância KNJ?',
     confirmDeleteWebhook: 'Remover o webhook da instância KNJ?',
+    serverDisabled: 'KNJPRO_ENABLED não está ativo no servidor: você pode preencher e salvar a configuração, mas o KNJ só funcionará após ativá-lo nas variáveis de ambiente e redeployar.',
+    forbidden: 'Somente o proprietário da empresa pode configurar o KNJ.',
+    loadError: 'Não foi possível ler a configuração KNJ do servidor. O formulário continua visível; tente novamente em alguns segundos.',
+    missingTable: 'Falta aplicar scripts/knjpro.sql no banco de dados.',
+    missingColumns: 'Falta aplicar scripts/knjpro-messaging.sql no banco de dados.',
+    notConfigured: 'KNJ não configurado: falta instância ou token (preencha abaixo).',
+    companyDisabled: 'KNJ não está habilitado para esta empresa (ative abaixo e salve).',
+    loading: 'Consultando configuração…',
     webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
   },
   en: {
@@ -74,6 +90,14 @@ const STRINGS = {
     webhookDeleted: 'Webhook removed.',
     confirmWebhook: 'Register this webhook on the KNJ instance?',
     confirmDeleteWebhook: 'Remove the webhook from the KNJ instance?',
+    serverDisabled: 'KNJPRO_ENABLED is not active on the server: you can fill in and save the config, but KNJ will not work until it is enabled in the environment variables and redeployed.',
+    forbidden: 'Only the company owner can configure KNJ.',
+    loadError: 'Could not read the KNJ config from the server. The form stays visible; retry in a few seconds.',
+    missingTable: 'scripts/knjpro.sql has not been applied to the database yet.',
+    missingColumns: 'scripts/knjpro-messaging.sql has not been applied to the database yet.',
+    notConfigured: 'KNJ not configured: instance or token missing (fill them in below).',
+    companyDisabled: 'KNJ is not enabled for this company (enable it below and save).',
+    loading: 'Loading config…',
     webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
   }
 };
@@ -81,6 +105,7 @@ const STRINGS = {
 export default function KnjproPanel({lang = 'es'}) {
   const t = STRINGS[lang] || STRINGS.es;
   const [config, setConfig] = useState(null);
+  const [configState, setConfigState] = useState('loading'); // loading|ready|forbidden|error
   const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false});
   const [webhookForm, setWebhookForm] = useState({url: '', secret: ''});
   const [webhookRemote, setWebhookRemote] = useState(undefined);
@@ -89,14 +114,27 @@ export default function KnjproPanel({lang = 'es'}) {
   const active = useRef(null), url = useRef('');
   useEffect(() => () => { active.current?.abort(); if (url.current) URL.revokeObjectURL(url.current); }, []);
 
+  function errorMessage(code, fallback) {
+    if (code === 'knjpro_disabled') return t.serverDisabled;
+    if (code === 'knjpro_not_configured') return t.notConfigured;
+    if (code === 'knjpro_company_disabled') return t.companyDisabled;
+    if (code === 'forbidden') return t.forbidden;
+    return fallback || t.unavailable;
+  }
+  async function responseError(r) {
+    const body = await r.json().catch(() => null);
+    return errorMessage(body?.code, body?.error);
+  }
   async function refreshConfig() {
-    const r = await fetch('/api/knjpro/config', {credentials: 'same-origin', cache: 'no-store'});
-    if (!r.ok) return null;
-    const c = await r.json();
-    setConfig(c);
-    setForm(f => ({...f, knj_company_id: c.knj_company_id || '', bot_id: c.bot_id || '', instance_id: c.instance_id || '', enabled: !!c.enabled}));
-    setWebhookForm(f => ({...f, url: c.webhook_url || (window.location.origin + (c.webhook_endpoint || '/api/webhooks/knjpro'))}));
-    return c;
+    try {
+      const r = await fetch('/api/knjpro/config', {credentials: 'same-origin', cache: 'no-store'});
+      if (!r.ok) { setConfigState(r.status === 403 ? 'forbidden' : 'error'); return null; }
+      const c = await r.json();
+      setConfig(c); setConfigState('ready');
+      setForm(f => ({...f, knj_company_id: c.knj_company_id || '', bot_id: c.bot_id || '', instance_id: c.instance_id || '', enabled: !!c.enabled}));
+      setWebhookForm(f => ({...f, url: c.webhook_url || (window.location.origin + (c.webhook_endpoint || '/api/webhooks/knjpro'))}));
+      return c;
+    } catch { setConfigState('error'); return null; }
   }
   useEffect(() => { refreshConfig().catch(() => {}); }, []);
 
@@ -105,24 +143,24 @@ export default function KnjproPanel({lang = 'es'}) {
     setBusy(true);
     try {
       const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...form, confirm: true})});
-      if (!r.ok) throw Error('save');
+      if (!r.ok) throw Error(await responseError(r));
       setForm(f => ({...f, api_token: ''}));
       setNotice(t.saved);
       await refreshConfig();
-    } catch { setNotice(t.unavailable); } finally { setBusy(false); }
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function runAction(action) {
     if (!window.confirm('¿Confirmás la acción ' + action + ' en la instancia KNJ?')) return;
     setBusy(true);
     try {
       const r = await fetch('/api/knjpro/actions', {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action, confirm: true})});
-      if (!r.ok) throw Error('action');
+      if (!r.ok) throw Error(await responseError(r));
       setNotice('Acción ' + action + ' enviada.');
-    } catch { setNotice(t.unavailable); } finally { setBusy(false); }
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function webhookCall(method, body) {
     const r = await fetch('/api/knjpro/webhook', {method, credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
-    if (!r.ok) throw Error('webhook');
+    if (!r.ok) throw Error(await responseError(r));
     return r.json();
   }
   async function registerWebhook() {
@@ -133,7 +171,7 @@ export default function KnjproPanel({lang = 'es'}) {
       setWebhookForm(f => ({...f, secret: ''}));
       setNotice(t.webhookSaved);
       await refreshConfig();
-    } catch { setNotice(t.unavailable); } finally { setBusy(false); }
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function deleteWebhook() {
     if (!window.confirm(t.confirmDeleteWebhook)) return;
@@ -143,14 +181,14 @@ export default function KnjproPanel({lang = 'es'}) {
       setWebhookRemote(null);
       setNotice(t.webhookDeleted);
       await refreshConfig();
-    } catch { setNotice(t.unavailable); } finally { setBusy(false); }
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function checkWebhook() {
     setBusy(true);
     try {
       const result = await webhookCall('GET');
       setWebhookRemote(result.data || null);
-    } catch { setNotice(t.unavailable); } finally { setBusy(false); }
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function load(kind) {
     if (active.current) return;
@@ -158,7 +196,7 @@ export default function KnjproPanel({lang = 'es'}) {
     if (url.current) { URL.revokeObjectURL(url.current); url.current = ''; setQr(''); }
     try {
       const r = await fetch('/api/knjpro/' + kind, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
-      if (!r.ok) throw Error('Unavailable');
+      if (!r.ok) throw Error(await responseError(r));
       if (kind === 'qr') {
         if (!r.headers.get('content-type')?.startsWith('image/png')) throw Error('Invalid QR');
         const blob = await r.blob(); if (controller.signal.aborted) return;
@@ -167,10 +205,11 @@ export default function KnjproPanel({lang = 'es'}) {
         const result = await r.json(); if (controller.signal.aborted) return;
         if (kind === 'status') setStatus(result.data); else setSettings(result.data);
       }
-    } catch (e) { if (!controller.signal.aborted) { setNotice(t.unavailable); setStatus(null); setSettings(null); } }
+    } catch (e) { if (!controller.signal.aborted) { setNotice(e.message || t.unavailable); setStatus(null); setSettings(null); } }
     finally { if (!controller.signal.aborted) { active.current = null; setBusy(false); } }
   }
 
+  const cfg = config || {enabled: false, configured: false, messaging: false, webhook_ready: false, webhook_configured: false};
   return <div className="panel" style={{padding: 20, marginBottom: 18, display: 'grid', gap: 12}}>
     <h3>{t.title}</h3><p>{t.intro}</p>
     <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
@@ -181,8 +220,14 @@ export default function KnjproPanel({lang = 'es'}) {
     {notice && <p role="status">{notice}</p>}
     {status && <p>{t.state}: {status.status}</p>}
     {settings && <p>{t.ai}: {settings.ai_enabled === true ? t.yes : t.no}</p>}
-    {config && <div style={{display: 'grid', gap: 8, maxWidth: 560}}>
-      <p>{config.enabled ? t.enabledOn : t.enabledOff} · {config.configured ? t.tokenSaved : t.tokenMissing}</p>
+    {configState === 'loading' && <p role="status">{t.loading}</p>}
+    {configState === 'forbidden' && <p role="alert">{t.forbidden}</p>}
+    {configState === 'error' && <p role="alert">{t.loadError}</p>}
+    {config && config.server_enabled === false && <p role="alert">{t.serverDisabled}</p>}
+    {config?.db_status === 'missing_table' && <p role="alert">{t.missingTable}</p>}
+    {config?.db_status === 'missing_columns' && <p role="alert">{t.missingColumns}</p>}
+    <div style={{display: 'grid', gap: 8, maxWidth: 560}}>
+      <p>{cfg.enabled ? t.enabledOn : t.enabledOff} · {cfg.configured ? t.tokenSaved : t.tokenMissing}</p>
       <label>{t.companyId}<input value={form.knj_company_id} onChange={e => setForm({...form, knj_company_id: e.target.value})} inputMode="numeric"/></label>
       <label>{t.botId}<input value={form.bot_id} onChange={e => setForm({...form, bot_id: e.target.value})} inputMode="numeric"/></label>
       <label>{t.instanceId}<input value={form.instance_id} onChange={e => setForm({...form, instance_id: e.target.value})} inputMode="numeric"/></label>
@@ -190,20 +235,20 @@ export default function KnjproPanel({lang = 'es'}) {
       <label><input type="checkbox" checked={form.enabled} onChange={e => setForm({...form, enabled: e.target.checked})}/> {t.enable}</label>
       <button type="button" disabled={busy} onClick={saveConfig}>{t.save}</button>
       <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-        {['start', 'stop', 'restart', 'relink'].map(a => <button key={a} type="button" disabled={busy || !config.enabled} onClick={() => runAction(a)}>{a}</button>)}
+        {['start', 'stop', 'restart', 'relink'].map(a => <button key={a} type="button" disabled={busy || !cfg.enabled} onClick={() => runAction(a)}>{a}</button>)}
       </div>
       <h4 style={{margin: '8px 0 0'}}>{t.messaging}</h4>
-      <p>{config.messaging ? '● ' + t.messagingReady : '○ ' + t.messagingOff}<br/>
-         {config.webhook_ready ? '● ' + t.webhookReady : '○ ' + t.webhookOff}</p>
+      <p>{cfg.messaging ? '● ' + t.messagingReady : '○ ' + t.messagingOff}<br/>
+         {cfg.webhook_ready ? '● ' + t.webhookReady : '○ ' + t.webhookOff}</p>
       <label>{t.webhookUrl}<input value={webhookForm.url} onChange={e => setWebhookForm({...webhookForm, url: e.target.value})} inputMode="url"/></label>
       <label>{t.webhookSecret}<input type="password" autoComplete="new-password" value={webhookForm.secret} onChange={e => setWebhookForm({...webhookForm, secret: e.target.value})}/></label>
       <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-        <button type="button" disabled={busy || !config.messaging || webhookForm.secret.length < 16} onClick={registerWebhook}>{t.registerWebhook}</button>
-        <button type="button" disabled={busy || !config.messaging} onClick={checkWebhook}>{t.checkWebhook}</button>
-        <button type="button" disabled={busy || !config.webhook_configured} onClick={deleteWebhook}>{t.deleteWebhook}</button>
+        <button type="button" disabled={busy || !cfg.messaging || webhookForm.secret.length < 16} onClick={registerWebhook}>{t.registerWebhook}</button>
+        <button type="button" disabled={busy || !cfg.messaging} onClick={checkWebhook}>{t.checkWebhook}</button>
+        <button type="button" disabled={busy || !cfg.webhook_configured} onClick={deleteWebhook}>{t.deleteWebhook}</button>
       </div>
       {webhookRemote !== undefined && <p>{t.webhookRemote}: {webhookRemote ? (webhookRemote.url || '') + ' · ' + (webhookRemote.enabled === false ? t.no : t.yes) : t.webhookNone}</p>}
-    </div>}
+    </div>
     {qr && <div><img src={qr} alt="WhatsApp QR" style={{maxWidth: 240, width: '100%'}}/><p>{t.qrHint}</p></div>}
   </div>;
 }
