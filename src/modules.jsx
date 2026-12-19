@@ -4,9 +4,12 @@ import EmailCampaignEditor from './email-campaign-editor.jsx';
 import EvolutionPanel from './evolution-panel.jsx';
 import AiReceptionPanel from './ai-reception-provider-panel.jsx';
 import KnowledgeManager from './knowledge-manager.jsx';
+import {mapFanOut,createInFlightDedupe,pollDelayWithJitter} from './rate-limit.js';
 
 const uiText=(lang,es,pt,en)=>lang==='pt'?pt:lang==='en'?en:es;
-const api=async(path,method='GET',body)=>{const r=await fetch('/api'+path,{method,credentials:'include',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Request failed');return d};
+const apiOnce=async(path,method='GET',body)=>{const r=await fetch('/api'+path,{method,credentials:'include',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok){const e=Error(d.error||'Request failed');e.status=r.status;const ra=Number(r.headers.get('Retry-After'));e.retryAfter=Number.isFinite(ra)?ra:null;throw e}return d};
+const apiDedupe=createInFlightDedupe();
+const api=(path,method='GET',body)=>String(method).toUpperCase()==='GET'&&!body?apiDedupe.run(path,()=>apiOnce(path,method,body)):apiOnce(path,method,body);
 const translations={es:{automation:'Automatizaciones',campaigns:'Campañas',ai:'IA conversacional',reports:'Reportes',integrations:'Integraciones',new:'Crear',name:'Nombre',save:'Guardar',empty:'Sin registros',draft:'Borrador',note:'Los envíos y la IA requieren un proveedor conectado; guardar configuraciones no activa mensajes externos.',rules:'Reglas',knowledge:'Base de conocimiento'},pt:{automation:'Automações',campaigns:'Campanhas',ai:'IA conversacional',reports:'Relatórios',integrations:'Integrações',new:'Criar',name:'Nome',save:'Salvar',empty:'Sem registros',draft:'Rascunho',note:'Envios e IA exigem um provedor conectado; salvar configurações não ativa mensagens externos.',rules:'Regras',knowledge:'Base de conhecimento'},en:{automation:'Workflows',campaigns:'Campaigns',ai:'Conversation AI',reports:'Reports',integrations:'Integrations',new:'Create',name:'Name',save:'Save',empty:'No records',draft:'Draft',note:'Sending and AI require a connected provider; saving settings does not activate external messaging.',rules:'Rules',knowledge:'Knowledge base'}};
 function useRemote(path,onError){const [data,setData]=useState(null),[rev,setRev]=useState(0);useEffect(()=>{let active=true;api(path).then(x=>active&&setData(x)).catch(onError);return()=>{active=false}},[path,rev]);return [data,()=>setRev(v=>v+1)]}
 function Panel({children}){return <div className="panel" style={{padding:20,marginBottom:18}}>{children}</div>}
@@ -141,14 +144,14 @@ function IntegrationsOverview({data,error,user}){
   setOperations(ops.status==='fulfilled'?ops.value:null);
   if(instances.status==='fulfilled'){
    const rows=Array.isArray(instances.value)?instances.value:[];
-   const results=await Promise.allSettled(rows.map(i=>api('/evolution/instances/'+i.id+'/status')));
+   const results=await mapFanOut(rows,i=>api('/evolution/instances/'+i.id+'/status'),{concurrency:4,jitterMs:200});
    if(active)setWhatsapp({loading:false,total:rows.length,connected:results.filter(x=>x.status==='fulfilled'&&['open','connected'].includes(String(x.value.state).toLowerCase())).length,details:results.map((x,i)=>({name:rows[i].label||rows[i].name,state:x.status==='fulfilled'?String(x.value.state):'No disponible'}))});
   }else setWhatsapp({loading:false,total:0,connected:0,error:true});
   if(firstLoad&&selection.status==='fulfilled'&&selection.value.builderbot_configured&&user?.role==='owner'){
    try{await api('/builderbot/test','POST',{});if(active)setBotHealth('Conexión API verificada')}catch(e){if(active)setBotHealth('Error de conexión: '+e.message)}
   }else setBotHealth(null);
   firstLoad=false;if(active)setUpdated(new Date().toLocaleTimeString());}finally{loading=false}
- };load();const timer=setInterval(load,60000);return()=>{active=false;clearInterval(timer)}},[user?.role]);
+ };let timer=null;const schedule=()=>{timer=setTimeout(async()=>{await load();if(active)schedule()},pollDelayWithJitter(60000))};load();schedule();return()=>{active=false;if(timer)clearTimeout(timer)}},[user?.role]);
  const evolution=whatsapp.loading?'Consultando…':whatsapp.error?'No se pudo verificar':whatsapp.total===0?'Sin instancias registradas':whatsapp.connected+' conectada(s) de '+whatsapp.total+' · '+(whatsapp.details||[]).map(x=>x.name+': '+x.state).join(' | ');
  const builderbot=provider?.error?'No se pudo verificar':!provider?'Consultando…':!provider.builderbot_configured?'Sin configurar':botHealth||'Credenciales registradas (conexión no verificada)';
  const active=provider?.provider==='builderbot'?'Sistema IA 2 · BuilderBot':provider?.provider==='evolution'?'Plataforma':'No disponible';

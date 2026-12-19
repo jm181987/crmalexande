@@ -1,7 +1,10 @@
 import React,{useState,useEffect,useCallback} from 'react';
 import {Wifi,WifiOff,RefreshCw,Plus,Smartphone,Activity,ShieldCheck,History,Settings2,Trash2,ChevronDown,ChevronUp,AlertTriangle,CheckCircle2,Clock3,Radio,Copy} from 'lucide-react';
 import './evolution-panel.css';
-const request=async(path,method='GET',body)=>{const r=await fetch('/api'+path,{method,credentials:'include',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Request failed');return d};
+import {mapFanOut,createInFlightDedupe,pollDelayWithJitter} from './rate-limit.js';
+const requestOnce=async(path,method='GET',body)=>{const r=await fetch('/api'+path,{method,credentials:'include',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok){const e=Error(d.error||'Request failed');e.status=r.status;const ra=Number(r.headers.get('Retry-After'));e.retryAfter=Number.isFinite(ra)?ra:null;throw e}return d};
+const requestDedupe=createInFlightDedupe();
+const request=(path,method='GET',body)=>String(method).toUpperCase()==='GET'&&!body?requestDedupe.run(path,()=>requestOnce(path,method,body)):requestOnce(path,method,body);
 const connected=s=>['open','connected'].includes(String(s||'').toLowerCase());
 const tone=s=>connected(s)?'online':['connecting','pending','created'].includes(String(s||'').toLowerCase())?'pending':String(s||'').startsWith('error:')?'error':'offline';
 export default function EvolutionPanel({user,error,lang='pt',readOnly=false}){
@@ -14,8 +17,8 @@ export default function EvolutionPanel({user,error,lang='pt',readOnly=false}){
  const canAssign=!readOnly&&(user.role==='owner'||user.role==='manager');
  useEffect(()=>{if(!canAssign)return;request('/users').then(setUsers).catch(e=>error(e.message))},[canAssign,error]);
  const assign=(instanceId,userId)=>run(async()=>{await request('/evolution/instances/'+instanceId+'/owner','PUT',{user_id:userId||null});await refresh()});
- const refresh=useCallback(async()=>{setLoading(true);try{const rows=await request('/evolution/instances');setInstances(rows);const results=await Promise.allSettled(rows.map(i=>request('/evolution/instances/'+i.id+'/status')));setStatus(prev=>{const next={...prev};results.forEach((r,k)=>{next[rows[k].id]=r.status==='fulfilled'?r.value.state:'error: '+String(r.reason?.message||'Sin respuesta')});return next});setChecked(new Date())}catch(e){error(e.message)}finally{setLoading(false)}},[error]);
- useEffect(()=>{refresh();const timer=setInterval(()=>{if(!document.hidden)refresh()},60000);return()=>clearInterval(timer)},[refresh]);
+ const refresh=useCallback(async()=>{setLoading(true);try{const rows=await request('/evolution/instances');setInstances(rows);const results=await mapFanOut(rows,i=>request('/evolution/instances/'+i.id+'/status'),{concurrency:4,jitterMs:200});setStatus(prev=>{const next={...prev};results.forEach((r,k)=>{next[rows[k].id]=r.status==='fulfilled'?r.value.state:'error: '+String(r.reason?.message||'Sin respuesta')});return next});setChecked(new Date())}catch(e){error(e.message)}finally{setLoading(false)}},[error]);
+ useEffect(()=>{refresh();let timer=null,stopped=false;const schedule=()=>{timer=setTimeout(()=>{if(stopped)return;if(!document.hidden)refresh();schedule()},pollDelayWithJitter(60000))};schedule();return()=>{stopped=true;if(timer)clearTimeout(timer)}},[refresh]);
  const run=async(fn)=>{setBusy(true);try{await fn()}catch(e){error(e.message)}finally{setBusy(false)}};
  const create=e=>{e.preventDefault();run(async()=>{const d=await request('/evolution/instances','POST',{name,label});setName('');setLabel('');setShowCreate(false);setQrInstanceId(d.id);setQr(null);setQrError('');await inspectQr(d.id);await refresh()})};
  const inspectQr=async id=>{const d=await request('/evolution/instances/'+id+'/connect');if(d.state==='open'||d.state==='connected'){setQr(null);setQrError('WhatsApp ya está conectado.');await refresh();return}const value=d.base64||null;if(!value){setQr(null);setQrError('Plataforma no devolvió un código QR. Revisá el estado de la instancia y los registros de Plataforma.');return}setQr(value);setQrUpdated(Date.now());setQrError('')};
