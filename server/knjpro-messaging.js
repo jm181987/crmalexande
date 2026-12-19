@@ -47,7 +47,13 @@ function rowConfig(c) {
     token: c.api_token_encrypted ? decryptKnjproValue(c.api_token_encrypted) : null,
     webhook_url: c.webhook_url || null,
     webhook_secret: c.webhook_secret_encrypted ? decryptKnjproValue(c.webhook_secret_encrypted) : null,
-    commercial_phone: normalizeKnjproPhone(c.commercial_phone || process.env.KNJPRO_COMMERCIAL_PHONE)
+    commercial_phone: normalizeKnjproPhone(c.commercial_phone || process.env.KNJPRO_COMMERCIAL_PHONE),
+    // Audit metadata (scripts/knjpro-global-key.sql); absent on older schemas.
+    key_scope: c.key_scope || null,
+    knj_company_name: c.knj_company_name || null,
+    bot_name: c.bot_name || null,
+    configured_by: c.configured_by || null,
+    configured_at: c.configured_at || null
   };
 }
 
@@ -55,6 +61,7 @@ export async function knjproCompanyConfig(companyId) {
   // Newest columns first; each fallback keeps older manual SQL states working
   // (scripts/knjpro.sql -> knjpro-messaging.sql -> knjpro-parity.sql).
   const attempts = [
+    'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone,key_scope,knj_company_name,bot_name,configured_by,configured_at FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled FROM public.crm_knjpro_settings WHERE company_id=$1'
@@ -126,8 +133,18 @@ export const isKnjproRateLimited = e => e?.status === 429 || e?.code === 'knjpro
 // Send one message through KNJ. Returns the CRM external_id to store.
 // Throws coded errors (knjpro_not_configured / knjpro_http_<status>) so batch
 // workers can record a stable error_code without leaking provider bodies.
-export async function sendKnjproMessage(companyId, message) {
-  const {cfg, client} = await readyClient(companyId);
+// The only KNJ target a CRM company may operate is the company/bot/instance
+// its owner saved in crm_knjpro_settings. Even with a global key (which can
+// see every KNJ company), sends/status/settings/webhook never take a target
+// from the request: they always resolve through this saved config.
+export const knjproOperationTarget = cfg => cfg ? {
+  knj_company_id: cfg.knj_company_id ? String(cfg.knj_company_id) : null,
+  bot_id: cfg.bot_id ? String(cfg.bot_id) : null,
+  instance_id: cfg.instance_id ? String(cfg.instance_id) : null
+} : null;
+
+export async function sendKnjproMessage(companyId, message, deps = {}) {
+  const {cfg, client} = deps.cfg && deps.client ? deps : await readyClient(companyId);
   const number = normalizeKnjproPhone(message?.to);
   if (!number) throw new Error('invalid_phone');
   let result;
@@ -137,10 +154,10 @@ export async function sendKnjproMessage(companyId, message) {
   const messageId = result?.data?.id;
   return messageId === undefined || messageId === null ? null : knjproExternalId(cfg.instance_id, messageId);
 }
-export const sendKnjproText = (companyId, phone, text, {pauseAi = false} = {}) =>
-  sendKnjproMessage(companyId, {to: phone, type: 'text', text, ...(pauseAi ? {pause_ai: true} : {})});
-export const sendKnjproMedia = (companyId, phone, media, {pauseAi = false} = {}) =>
-  sendKnjproMessage(companyId, {to: phone, ...media, ...(pauseAi ? {pause_ai: true} : {})});
+export const sendKnjproText = (companyId, phone, text, {pauseAi = false, ...deps} = {}) =>
+  sendKnjproMessage(companyId, {to: phone, type: 'text', text, ...(pauseAi ? {pause_ai: true} : {})}, deps);
+export const sendKnjproMedia = (companyId, phone, media, {pauseAi = false, ...deps} = {}) =>
+  sendKnjproMessage(companyId, {to: phone, ...media, ...(pauseAi ? {pause_ai: true} : {})}, deps);
 
 // Insert an outbound KNJ message row, tagging its origin (human/ai/campaign/
 // reminder/followup) when scripts/knjpro-parity.sql has been applied. If a

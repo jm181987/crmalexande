@@ -52,7 +52,13 @@ const STRINGS = {
     scopeError: scope => 'El token no tiene permiso ' + scope + ': pedilo en la clave API de KNJ o cargá los IDs a mano.',
     optionsError: 'No se pudieron cargar las opciones de KNJ. Podés reintentar o cargar los IDs a mano.',
     fromBots: 'Instancias tomadas de la lista de bots (el token no tiene instances:read).',
-    webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
+    webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado',
+    globalKeyWarning: count => '⚠️ Clave global KNJ: este token puede ver y operar TODAS las empresas KNJ' + (count ? ' (' + count + ' visibles)' : '') + '. Guardá con cuidado: esta empresa del CRM va a operar solo la empresa/bot/instancia que elijas y guardes acá, pero quien tenga esta clave puede operar las demás. No la compartas.',
+    globalKeyHint: 'Si pegás una clave global KNJ, los selectores van a listar todas las empresas KNJ. Elegí la de esta empresa del CRM y guardá con cuidado.',
+    confirmGlobalSave: (company, bot) => '⚠️ Clave global: vas a guardar ' + company + ' / ' + bot + ' como empresa/bot KNJ de esta empresa del CRM. ¿Confirmás?',
+    companyKey: 'Clave de empresa KNJ: solo ve su propia empresa.',
+    auditLine: (who, when, company, bot, scope) => 'Última configuración KNJ: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · clave ' + scope : ''),
+    auditUnknown: 'sin registro'
   },
   pt: {
     title: 'Provedor adicional · KNJ BOT CLOUD',
@@ -103,7 +109,13 @@ const STRINGS = {
     scopeError: scope => 'O token não tem permissão ' + scope + ': peça na chave API do KNJ ou preencha os IDs à mão.',
     optionsError: 'Não foi possível carregar as opções do KNJ. Tente de novo ou preencha os IDs à mão.',
     fromBots: 'Instâncias tiradas da lista de bots (o token não tem instances:read).',
-    webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
+    webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado',
+    globalKeyWarning: count => '⚠️ Chave global KNJ: este token pode ver e operar TODAS as empresas KNJ' + (count ? ' (' + count + ' visíveis)' : '') + '. Salve com cuidado: esta empresa do CRM vai operar só a empresa/bot/instância que você escolher e salvar aqui, mas quem tiver esta chave pode operar as demais. Não compartilhe.',
+    globalKeyHint: 'Se colar uma chave global KNJ, os seletores vão listar todas as empresas KNJ. Escolha a desta empresa do CRM e salve com cuidado.',
+    confirmGlobalSave: (company, bot) => '⚠️ Chave global: você vai salvar ' + company + ' / ' + bot + ' como empresa/bot KNJ desta empresa do CRM. Confirmar?',
+    companyKey: 'Chave de empresa KNJ: só enxerga a própria empresa.',
+    auditLine: (who, when, company, bot, scope) => 'Última configuração KNJ: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · chave ' + scope : ''),
+    auditUnknown: 'sem registro'
   },
   en: {
     title: 'Additional provider · KNJ BOT CLOUD',
@@ -154,7 +166,13 @@ const STRINGS = {
     scopeError: scope => 'The token lacks the ' + scope + ' permission: add it to the KNJ API key or type the IDs by hand.',
     optionsError: 'Could not load KNJ options. Retry or type the IDs by hand.',
     fromBots: 'Instances taken from the bot list (the token lacks instances:read).',
-    webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
+    webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered',
+    globalKeyWarning: count => '⚠️ Global KNJ key: this token can see and operate ALL KNJ companies' + (count ? ' (' + count + ' visible)' : '') + '. Save carefully: this CRM company will operate only the company/bot/instance you pick and save here, but anyone holding this key can operate the others. Do not share it.',
+    globalKeyHint: 'If you paste a global KNJ key, the selectors will list every KNJ company. Pick this CRM company\'s one and save carefully.',
+    confirmGlobalSave: (company, bot) => '⚠️ Global key: you are about to save ' + company + ' / ' + bot + ' as this CRM company\'s KNJ company/bot. Confirm?',
+    companyKey: 'KNJ company key: it only sees its own company.',
+    auditLine: (who, when, company, bot, scope) => 'Last KNJ config: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · ' + scope + ' key' : ''),
+    auditUnknown: 'no record'
   }
 };
 
@@ -200,9 +218,19 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
   }
   useEffect(() => { refreshConfig().catch(() => {}); }, []);
 
+  const isGlobalKey = options?.global_key === true || options?.key_scope === 'global' ||
+    config?.global_key === true || config?.key_scope === 'global';
   async function saveConfig(override) {
     const payload = {...form, ...(override || {})};
-    if (!override && !window.confirm(t.confirmSave)) return;
+    if (!override) {
+      const company = (options?.companies || []).find(c => String(c.id) === String(payload.knj_company_id));
+      const bot = (options?.bots || []).find(b => String(b.id) === String(payload.bot_id));
+      const question = isGlobalKey
+        ? t.confirmGlobalSave(company ? optLabel(company) : '#' + (payload.knj_company_id || '?'),
+            bot ? optLabel(bot) : '#' + (payload.bot_id || '?'))
+        : t.confirmSave;
+      if (!window.confirm(question)) return;
+    }
     setBusy(true);
     try {
       const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...payload, confirm: true})});
@@ -355,6 +383,14 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
     <div style={{display: 'grid', gap: 8, maxWidth: 720}}>
       <p>{cfg.enabled ? t.enabledOn : t.enabledOff} · {cfg.configured ? t.tokenSaved : t.tokenMissing}</p>
       <p style={{margin: 0}}>{t.optionsHint}</p>
+      {isGlobalKey && <p role="alert" style={{margin: 0, padding: '10px 12px', border: '1px solid #b45309', borderRadius: 8, background: 'rgba(245,158,11,.14)'}}>{t.globalKeyWarning(options?.visible_company_count || 0)}</p>}
+      {!isGlobalKey && options?.key_scope === 'company' && <p role="status" style={{margin: 0}}>{t.companyKey}</p>}
+      {config?.audit && <p role="status" style={{margin: 0}}>{t.auditLine(
+        config.audit.configured_by_name || config.audit.configured_by_email || t.auditUnknown,
+        config.audit.configured_at ? new Date(config.audit.configured_at).toLocaleString(lang) : t.auditUnknown,
+        (config.knj_company_name ? config.knj_company_name + ' ' : '') + '#' + (config.audit.knj_company_id || config.knj_company_id || '?'),
+        (config.bot_name ? config.bot_name + ' ' : '') + '#' + (config.audit.bot_id || config.bot_id || '?'),
+        config.audit.key_scope || config.key_scope || '')}</p>}
       {!cfg.configured && <p role="status" style={{margin: 0}}>{t.saveTokenFirst}</p>}
       {options?.errors?.companies?.startsWith('forbidden_scope') && <p role="alert" style={{margin: 0}}>{t.scopeError('companies:read')}</p>}
       {options?.errors?.bots === 'forbidden_scope' && <p role="alert" style={{margin: 0}}>{t.scopeError('bots:read')}</p>}
@@ -406,6 +442,7 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
       </div>}
       <label>{t.commercialPhone}<input value={form.commercial_phone} onChange={e => setForm({...form, commercial_phone: e.target.value})} inputMode="tel" placeholder="59894920949"/></label>
       <label>{t.token}<input type="password" autoComplete="new-password" value={form.api_token} onChange={e => setForm({...form, api_token: e.target.value})}/></label>
+      <p role="status" style={{margin: 0}}>{t.globalKeyHint}</p>
       <label><input type="checkbox" checked={form.enabled} onChange={e => setForm({...form, enabled: e.target.checked})}/> {t.enable}</label>
       <button type="button" disabled={busy} onClick={() => saveConfig()}>{t.save}</button>
       <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
