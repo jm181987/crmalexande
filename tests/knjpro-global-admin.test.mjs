@@ -109,6 +109,8 @@ function harness() {
     queryFn, companyConfig, createClient,
     encrypt: t => 'enc:' + t, decrypt: s => String(s).replace(/^enc:/, ''),
     fetchOptions: fetchKnjproOptions, serverEnabled: () => true,
+    syncHistory: async (companyId, {cfg}) => { calls.push(['syncHistory', companyId, cfg.instance_id]);
+      return {conversations: 5, messages: 40, stored: 40}; },
     messagingReady: cfg => !!cfg?.enabled && !!cfg?.token && !!cfg?.instance_id,
     webhookReady: cfg => !!cfg?.enabled && !!cfg?.webhook_secret});
   async function call(key, user, body = {}, query = {}) {
@@ -165,6 +167,10 @@ test('global admin in support configures Barão end to end, audited, Zarko untou
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   assert.equal(r.body.knj_company_name, 'Barão Free Shop');
   assert.equal(r.body.audited, true);
+  // Configuring a new company imports its existing chats right away, so
+  // Conversaciones is not empty; webhook still pending until registered.
+  assert.deepEqual(r.body.history_sync, {conversations: 5, messages: 40, stored: 40});
+  assert.equal(r.body.webhook_pending, true);
   // Registers the webhook and checks status/settings on Barão instance 4.
   r = await h.call('put /api/knjpro/webhook', globalAdminOnBarao,
     {confirm: true, url: 'https://crm.example.com/api/webhooks/knjpro',
@@ -173,7 +179,7 @@ test('global admin in support configures Barão end to end, audited, Zarko untou
   assert.equal(r.body.actor.mode, 'global_admin_support');
   await h.call('get /api/knjpro/status', globalAdminOnBarao);
   await h.call('get /api/knjpro/settings', globalAdminOnBarao);
-  assert.deepEqual(h.calls, [['setWebhook', '4'], ['instance', '4'], ['settings', '4']]);
+  assert.deepEqual(h.calls, [['syncHistory', 'crm-barao', '4'], ['setWebhook', '4'], ['instance', '4'], ['settings', '4']]);
   // Audit: clear actor + mode + home company, only for Barão, no token.
   const baraoAudit = h.audit.filter(a => a.company_id === 'crm-barao');
   assert.ok(baraoAudit.length >= 3);

@@ -13,7 +13,7 @@ const STRINGS = {
     tokenSaved: 'Token guardado', tokenMissing: 'Sin token',
     companyId: 'ID empresa KNJ', botId: 'ID bot', instanceId: 'ID instancia',
     token: 'Token (solo para guardar/reemplazar)', enable: 'Habilitar KNJ para esta empresa',
-    save: 'Guardar configuración KNJ', saved: 'Configuración KNJ guardada.',
+    save: 'Guardar configuración KNJ', saved: 'Configuración KNJ guardada.', historyImported: (c, m) => ' Historial importado: ' + c + ' conversaciones, ' + m + ' mensajes nuevos; ya se ven en Conversaciones.', historySyncFailed: ' No se pudo importar el historial automáticamente: usá «Sincronizar historial KNJ».', webhookPending: ' Falta registrar el webhook abajo para que lleguen los mensajes nuevos en vivo.',
     confirmSave: '¿Guardar la configuración KNJ de esta empresa?',
     messaging: 'Mensajería', messagingReady: 'Lista para enviar (configuración completa)',
     messagingOff: 'No lista: falta habilitar, instancia o token',
@@ -72,7 +72,7 @@ const STRINGS = {
     tokenSaved: 'Token salvo', tokenMissing: 'Sem token',
     companyId: 'ID empresa KNJ', botId: 'ID bot', instanceId: 'ID instância',
     token: 'Token (só para salvar/substituir)', enable: 'Habilitar KNJ para esta empresa',
-    save: 'Salvar configuração KNJ', saved: 'Configuração KNJ salva.',
+    save: 'Salvar configuração KNJ', saved: 'Configuração KNJ salva.', historyImported: (c, m) => ' Histórico importado: ' + c + ' conversas, ' + m + ' mensagens novas; já aparecem em Conversas.', historySyncFailed: ' Não foi possível importar o histórico automaticamente: use «Sincronizar histórico KNJ».', webhookPending: ' Falta registrar o webhook abaixo para as mensagens novas chegarem ao vivo.',
     confirmSave: 'Salvar a configuração KNJ desta empresa?',
     messaging: 'Mensageria', messagingReady: 'Pronta para enviar (configuração completa)',
     messagingOff: 'Não pronta: falta habilitar, instância ou token',
@@ -131,7 +131,7 @@ const STRINGS = {
     tokenSaved: 'Token saved', tokenMissing: 'No token',
     companyId: 'KNJ company ID', botId: 'Bot ID', instanceId: 'Instance ID',
     token: 'Token (only to save/replace)', enable: 'Enable KNJ for this company',
-    save: 'Save KNJ config', saved: 'KNJ config saved.',
+    save: 'Save KNJ config', saved: 'KNJ config saved.', historyImported: (c, m) => ' History imported: ' + c + ' conversations, ' + m + ' new messages; they now show in Conversations.', historySyncFailed: ' History could not be imported automatically: use “Sync KNJ history”.', webhookPending: ' Register the webhook below so new messages arrive live.',
     confirmSave: 'Save the KNJ config for this company?',
     messaging: 'Messaging', messagingReady: 'Ready to send (complete config)',
     messagingOff: 'Not ready: enable it and set instance and token',
@@ -242,7 +242,11 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
       const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...payload, confirm: true})});
       if (!r.ok) throw Error(await responseError(r));
       setForm(f => ({...f, ...payload, api_token: ''}));
-      setNotice(t.saved);
+      setNotice(t.saved +
+        (result?.history_sync && !result.history_sync.error
+          ? t.historyImported(result.history_sync.conversations || 0, result.history_sync.stored || 0)
+          : result?.history_sync?.error ? t.historySyncFailed : '') +
+        (result?.webhook_pending ? t.webhookPending : ''));
       await refreshConfig();
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
