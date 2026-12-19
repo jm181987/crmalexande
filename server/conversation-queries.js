@@ -19,10 +19,10 @@ export async function conversationListRows(user, queryFn) {
   return listCache.get(key, async () => {
     const args = isAgent(user) ? [user.company_id, user.id] : [user.company_id];
     const r = await queryFn(
-      'SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,' +
+      'SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,co.name AS company_name,' +
       '(SELECT body FROM messages m WHERE m.conversation_id=v.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_message,' +
       '(SELECT max(m.created_at) FROM messages m WHERE m.conversation_id=v.id) AS last_message_at ' +
-      'FROM conversations v JOIN contacts c ON c.id=v.contact_id ' +
+      'FROM conversations v JOIN companies co ON co.id=v.company_id JOIN contacts c ON c.id=v.contact_id AND c.company_id=v.company_id ' +
       'LEFT JOIN users u ON u.id=v.assignee_id WHERE v.company_id=$1' +
       (isAgent(user) ? ' AND v.assignee_id=$2' : '') +
       ' ORDER BY v.updated_at DESC,v.id DESC LIMIT 200', args);
@@ -82,10 +82,11 @@ export async function chatMessageRows(user, conversationId, afterId, queryFn) {
     ? 'ORDER BY m.created_at ASC,m.id ASC LIMIT 200'
     : 'ORDER BY m.created_at DESC,m.id DESC LIMIT 500';
   const r = await queryFn(
-    `SELECT m.*,u.name AS sender_name FROM messages m
+    `SELECT m.*,u.name AS sender_name,co.name AS company_name FROM messages m
      JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2
+     JOIN companies co ON co.id=v.company_id
      JOIN contacts sc ON sc.id=v.contact_id AND sc.company_id=v.company_id
-     LEFT JOIN users u ON u.id=m.sender_id
+     LEFT JOIN users u ON u.id=m.sender_id AND u.company_id=v.company_id
      WHERE ${sibling} AND ($6::uuid IS NULL OR v.id=$1 OR v.assignee_id=$6)${cursorSql} ${order}`,
     args);
   if (cursorSql) {

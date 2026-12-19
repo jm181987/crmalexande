@@ -68,7 +68,7 @@ Piloto por entorno (una sola empresa, sin fila en base de datos):
 - **Respuestas del bot visibles**: los salientes generados por la IA llegan
   por webhook `message.sent` (o por sincronización de historial al abrir la
   conversación / desde el panel) y se muestran en el hilo etiquetados
-  **🤖 IA KNJ**, distintos del humano (nombre del agente). Idempotente por `message.id`: un eco nunca duplica un
+  **🤖 <empresa registrada> IA**, distintos del humano (nombre del agente). Idempotente por `message.id`: un eco nunca duplica un
   mensaje ya guardado, y si el eco llega antes que el insert del CRM, la
   fila se reclama para el humano que envió.
 - **Recepción**: contacto/conversación/mensaje desde el webhook con firma
@@ -120,7 +120,7 @@ El CRM está alineado a este contrato exacto:
    contact_name, direction, body, type, media, origin, status,
    created_at}` con `origin` en `bot|human|contact|unknown`. Las
    respuestas del bot llegan por `message.sent` con `origin:"bot"` y se
-   muestran como **🤖 IA KNJ**; idempotente por `message.id`.
+   muestran como **🤖 <empresa registrada> IA**; idempotente por `message.id`.
 3. **Identidad**: `phone` es el número real en dígitos o `null` si
    WhatsApp solo expone un LID sin resolver; en ese caso vienen `jid`/`lid`
    y el CRM guarda el mensaje bajo esa identidad LID (nunca usa los dígitos

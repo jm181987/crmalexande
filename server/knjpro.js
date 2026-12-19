@@ -431,7 +431,7 @@ export function normalizeKnjproLid(...values) {
 // Normalize a webhook payload. Returns null for anything unrecognized so the
 // handler can acknowledge without inventing a contact/message. Accepts
 // message.received (inbound, or outbound echoes), message.sent (bot
-// outbound, visible in the CRM as IA KNJ) and message.status.
+// outbound, visible in the CRM as <registered company> IA) and message.status.
 export function normalizeKnjproWebhook(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const event = String(payload.event || payload.type || '');
