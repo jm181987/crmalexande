@@ -119,6 +119,10 @@ function fakeDb() {
       return {rowCount: 0, rows: []};
     }
     if (s.includes('INSERT INTO public.crm_agent_area_rules')) {
+      const rules = state.rules[params[0]];
+      if (rules && !rules.some(r => r.area === params[2])) {
+        rules.push({area: params[2], keywords: params[3], enabled: true, priority: 10});
+      }
       return {rowCount: 1, rows: []};
     }
     if (s.startsWith('UPDATE users SET agent_area')) {
@@ -250,4 +254,21 @@ test('agent areas must match a registered company area, normalized', () => {
   const noRules = validateAgentAreaConfig({rules: [],
     agents: [{id: 'a1', area: 'Ventas', secondary_areas: []}]});
   assert.match(noRules.error, /not registered/);
+});
+
+
+test('TV signal creates Electrónicos area and assigns its responsible', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = DEFAULT_AREA_RULES.filter(r => r.area !== 'Electrónicos');
+  state.users.push({id: 'a-electronicos', company_id: 'co-a', name: 'Elena Electrónicos',
+    role: 'agent', is_active: true, agent_area: 'Electrónicos', agent_secondary_areas: []});
+  const c = conv(state, 'co-a', 'conv-tv');
+  const r = await routeConversationByArea(
+    {companyId: 'co-a', conversationId: 'conv-tv', text: 'Quiero consultar por una TV',
+     signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
+  assert.equal(r.routed, true);
+  assert.equal(r.area, 'Electrónicos');
+  assert.equal(c.assignee_id, 'a-electronicos');
+  assert.ok(state.rules['co-a'].some(rule => rule.area === 'Electrónicos'),
+    'area becomes selectable for the company');
 });

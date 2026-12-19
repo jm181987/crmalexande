@@ -8,6 +8,10 @@
 // in the CRM Zarko database.
 
 export const DEFAULT_AREA_RULES = [
+  {area: 'Electrónicos', enabled: true, priority: 20, keywords: [
+    'tv', 'televisor', 'televisores', 'smart tv', 'electronicos',
+    'celular', 'celulares', 'notebook', 'computadora', 'auriculares',
+    'parlante', 'parlantes', 'consola', 'playstation', 'xbox']},
   {area: 'Ventas', enabled: true, priority: 10, keywords: [
     'precio', 'precios', 'comprar', 'compra', 'cotizacion', 'presupuesto',
     'catalogo', 'quiero contratar', 'vendas', 'preco', 'comprar', 'orcamento',
@@ -240,6 +244,20 @@ export async function routeConversationByArea(
       return {routed: false, reason: 'general_queue', decision};
     }
 
+    // A confident bot sector (e.g. TV -> Electrónicos) becomes a real,
+    // selectable company area when it does not exist yet. Assignment then
+    // proceeds normally; with no agent in that area it falls to the
+    // general/area queue below, never denying the transfer.
+    if (!routing.rules.some(r => areaKey(r.area ?? r.area_name) === areaKey(decision.area))) {
+      const keywords = decision.matched?.length ? decision.matched : [decision.area];
+      await queryFn(
+        `INSERT INTO public.crm_agent_area_rules
+           (company_id,area_key,area_name,keywords,enabled,priority)
+         VALUES($1,$2,$3,$4,true,10)
+         ON CONFLICT(company_id,area_key) DO NOTHING`,
+        [companyId, areaKey(decision.area), decision.area, keywords]);
+      routing.rules.push({area: decision.area, keywords, enabled: true, priority: 10});
+    }
     let agent = chooseAreaAgent(routing.agents, decision.area);
     // Stability: re-running routing (history import, vague follow-up) must
     // not bounce a chat between agents of the same area by load alone.
