@@ -43,6 +43,9 @@ function fakeQuery(calls) {
         rows: conv ? [{contact_id: conv.contact_id, phone: conv.contact_phone,
           lid: null}] : []};
     }
+    if (s.includes('SELECT v.id FROM conversations')) {
+      return {rowCount: 1, rows: [{id: params[0]}]};
+    }
     if (s.includes('FROM messages m')) {
       return {rowCount: 1, rows: [{id: 'msg-1', direction: 'inbound',
         body: 'hola', created_at: '2026-12-19T00:00:00Z'}]};
