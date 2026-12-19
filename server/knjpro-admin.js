@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {query} from './db.js';
 import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection} from './knjpro.js';
+import {invalidateConversationList} from './conversation-queries.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
   encryptKnjproValue as encryptToken, decryptKnjproValue, syncKnjproHistory
@@ -312,7 +313,30 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     const audited = await recordAudit(req, audit);
     // Selecting a different KNJ company/bot must not serve stale options.
     optionsCache.delete(String(req.user.company_id));
-    res.json({saved: true, server_enabled: serverEnabled(), enabled: v.enabled,
+    // A newly configured company (e.g. Barão/bot 4) has no chats in
+    // Conversaciones until history is imported: the webhook only brings
+    // future messages, and only once registered. Import existing history
+    // right on save when the selection changed or KNJ was just enabled, so
+    // chats are visible without hunting for the manual sync button. A sync
+    // failure never undoes the saved config; it is reported instead.
+    let historySync = null;
+    const selectionChanged = !previous ||
+      previous.knj_company_id !== (v.knj_company_id ? String(v.knj_company_id) : null) ||
+      previous.bot_id !== (v.bot_id ? String(v.bot_id) : null) ||
+      previous.instance_id !== (v.instance_id ? String(v.instance_id) : null);
+    if (v.enabled && effectiveToken && v.instance_id && (selectionChanged || req.body?.sync_history === true)) {
+      try {
+        historySync = await syncHistory(req.user.company_id, {
+          client: createClient({token: effectiveToken}),
+          cfg: {instance_id: String(v.instance_id), bot_id: v.bot_id ? String(v.bot_id) : null,
+            knj_company_id: v.knj_company_id ? String(v.knj_company_id) : null, token: effectiveToken}});
+        invalidateConversationList(req.user.company_id);
+      } catch (e) {
+        historySync = {error: e?.code || 'sync_failed', message: e?.message || 'History sync failed'};
+      }
+    }
+    res.json({saved: true, history_sync: historySync,
+      webhook_pending: !(webhookUrl && webhookSecret), server_enabled: serverEnabled(), enabled: v.enabled,
       configured: !!encrypted, webhook_configured: !!webhookSecret,
       knj_company_id: v.knj_company_id, bot_id: v.bot_id, instance_id: v.instance_id,
       knj_company_name: audit.knj_company_name, bot_name: audit.bot_name,
@@ -439,6 +463,7 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
     const c = await configured(req, res); if (!c) return;
     const result = await syncHistory(req.user.company_id, {client: c.client, cfg: c});
+    invalidateConversationList(req.user.company_id);
     res.json({ok: true, ...result});
   });
   route('get', '/conversations', async (req, res) => {
