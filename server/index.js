@@ -24,7 +24,7 @@ import {registerCampaignDelivery} from './campaign-delivery.js';
 import {dispatchCampaignBatch} from './campaign-worker.js';
 import {registerUnsubscribe} from './campaign-unsubscribe.js';
 import {registerSendgridEvents} from './sendgrid-events.js';
-import {runFollowupAutomations} from './followup-automation.js';
+import {runFollowupAutomations,getFollowupSettings,saveFollowupSettings} from './followup-automation.js';
 import {startAutomationScheduler} from './automation-scheduler.js';
 import {queueAppointmentReminders,dispatchAppointmentReminders,queueInternalAppointmentReminders,dispatchInternalAppointmentReminders} from './appointment-reminders.js';
 import {timingSafeEqual,createHash} from 'node:crypto';
@@ -828,17 +828,16 @@ app.patch('/api/pipelines/:pipelineId/stages/:stageId',auth,manager,asyncRoute(a
  res.json(r.rows[0]);
 }));
 // Per-company unanswered WhatsApp follow-up configuration (internal tasks only).
+// Missing crm_automation_rules schema degrades (defaults / 503 with the exact
+// SQL to run), never a bare Internal server error.
 app.get('/api/opportunities/followup-settings',auth,asyncRoute(async(req,res)=>{
- const r=await query("SELECT id,enabled,config FROM crm_automation_rules WHERE company_id=$1 AND trigger_event='opportunity_no_reply' AND action_type='create_task' ORDER BY created_at LIMIT 1",[req.user.company_id]);
- res.json({enabled:r.rows[0]?.enabled===true,days:r.rows[0]?.config?.days??3});
+ res.json(await getFollowupSettings(req.user.company_id,query));
 }));
 app.put('/api/opportunities/followup-settings',auth,manager,asyncRoute(async(req,res)=>{
  const days=Number(req.body?.days),enabled=req.body?.enabled;
  if(!Number.isInteger(days)||days<1||days>30||typeof enabled!=='boolean')return res.status(400).json({error:'Invalid follow-up settings'});
- const current=await query("SELECT id FROM crm_automation_rules WHERE company_id=$1 AND trigger_event='opportunity_no_reply' AND action_type='create_task' ORDER BY created_at LIMIT 1",[req.user.company_id]);
- if(current.rowCount)await query("UPDATE crm_automation_rules SET enabled=$3,config=jsonb_build_object('days',$4) WHERE id=$1 AND company_id=$2",[current.rows[0].id,req.user.company_id,enabled,days]);
- else await query("INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config,enabled) VALUES($1,'Seguimiento de oportunidades sin respuesta','opportunity_no_reply','create_task',jsonb_build_object('days',$2),$3)",[req.user.company_id,days,enabled]);
- res.json({enabled,days});
+ try{res.json(await saveFollowupSettings(req.user.company_id,{days,enabled},query))}
+ catch(e){if(e?.status===503)return res.status(503).json({error:e.message,code:e.code});throw e}
 }));
 const contactOppBackfillAt=new Map(),pipelineStagesEnsureAt=new Map();
 app.get('/api/opportunities',auth,asyncRoute(async(req,res)=>{
