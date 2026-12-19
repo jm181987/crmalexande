@@ -36,7 +36,14 @@ export function messageIdentity(message, contactName, lang = 'es', companyName =
   }
   if (HUMAN_ORIGINS.includes(origin) || (isKnj && message?.sender_id)) {
     const name = message?.sender_name || pick('human');
-    return {kind: 'human', side: 'right', label: '👤 ' + name, name};
+    // Human takeover replies are identified as agent + area in the CRM:
+    // the conversation's attention/assignment area wins (the sector the
+    // client was derived to), else the sender's registered area.
+    const area = String(message?.conversation_area || message?.sender_area || '')
+      .trim().replace(/\s+/g, ' ');
+    return {kind: 'human', side: 'right',
+      label: '👤 ' + name + (area ? ' · ' + area : ''), name,
+      ...(area ? {area} : {})};
   }
   if (origin === 'contact' || (isKnj && message?.direction !== 'outbound')) {
     const name = contactName || pick('customer');
@@ -50,7 +57,12 @@ export function messageIdentity(message, contactName, lang = 'es', companyName =
     return {kind: 'bot', side: 'right', label: '🤖 ' + aiName, name: aiName};
   }
   const out = message?.direction === 'outbound';
+  const humanArea = out && message?.sender_name
+    ? String(message?.conversation_area || message?.sender_area || '')
+        .trim().replace(/\s+/g, ' ') : '';
   return {kind: out ? 'human' : 'customer', side: out ? 'right' : 'left',
-    label: out && message?.sender_name ? message.sender_name : null,
-    name: out ? (message?.sender_name || null) : (contactName || null)};
+    label: out && message?.sender_name
+      ? message.sender_name + (humanArea ? ' · ' + humanArea : '') : null,
+    name: out ? (message?.sender_name || null) : (contactName || null),
+    ...(humanArea ? {area: humanArea} : {})};
 }

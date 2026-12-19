@@ -259,6 +259,176 @@ export function chooseFallbackResponsible(users = []) {
   return active.filter(u => u.role === 'manager').sort(byLoad)[0] || null;
 }
 
+// --- Client-facing derivation identity -------------------------------------
+// When the attending AI (KNJ, BuilderBot/Sistema IA 2 or Plataforma/
+// Evolution) derives a chat to the responsible agent, the client must be
+// told who continues the attention: the agent's real name + the area, e.g.
+// «Te derivo con Ana, de Bazar, que continúa tu atención». The bot reply
+// itself is generated outside the CRM and already sent when its webhook
+// arrives, so the CRM sends this as one short follow-up on the same
+// channel (never editing history, never claiming the bot said it). With
+// no assigned agent — or only a generic placeholder name — nothing is
+// sent: a name is never invented. The notice never says the transfer is
+// impossible; the assignment already happened in the CRM.
+const GENERIC_AGENT_NAMES = new Set(('agente agent responsable responsavel ' +
+  'humano human equipo equipe team operador operator asistente assistant ' +
+  'atencion atendimento ventas vendas soporte suporte cliente customer ' +
+  'usuario user admin administrador owner manager gerente').split(' '));
+
+// Real first name of the responsible, or null for empty/generic names.
+export function agentDisplayName(name) {
+  const clean = String(name || '').trim().replace(/\s+/g, ' ');
+  if (!clean || /[\[\]{}<>]/.test(clean)) return null;
+  const first = clean.split(' ')[0].replace(/[.,;:]+$/, '');
+  if (first.length < 2 || GENERIC_AGENT_NAMES.has(normalizeAreaText(clean)) ||
+      GENERIC_AGENT_NAMES.has(normalizeAreaText(first))) return null;
+  return first;
+}
+
+export function derivationMessage(agentName, area) {
+  const name = agentDisplayName(agentName);
+  const sector = cleanAreaName(area);
+  if (!name || !sector || normalizeAreaText(name) === normalizeAreaText(sector)) {
+    return null;
+  }
+  return 'Te derivo con ' + name + ', de ' + sector +
+    ', que continúa tu atención.';
+}
+
+// True when the bot reply already tells the client the agent + area, so
+// the CRM must not repeat it with a second message.
+export function botReplyNamesAgent(botText, agentName, area) {
+  const name = agentDisplayName(agentName);
+  const sector = cleanAreaName(area);
+  if (!name || !sector) return false;
+  const haystack = ' ' + normalizeAreaText(botText) + ' ';
+  return haystack.includes(' ' + normalizeAreaText(name) + ' ') &&
+    haystack.includes(' ' + normalizeAreaText(sector) + ' ');
+}
+
+const DERIVATION_INTENT =
+  /\b(derivo|derivando|transfiero|transfiro|transferindo|encamino|encaminho|sector|setor|area|departamento|responsable|responsavel|te paso|te passo|te conecto|continua tu atencion|continua seu atendimento|transfer(?:ring)? you|connect(?:ing)? you)\b/;
+
+export const botReplyDerives = botText =>
+  DERIVATION_INTENT.test(normalizeAreaText(botText)) ||
+  Boolean(extractBotNamedArea(botText, []));
+
+// Short signature for a human reply after takeover: «— Ana». Skipped when
+// the agent already signed/introduced themselves or the body is media.
+export function signHumanMessage(body, agentName) {
+  const text = String(body || '').trim();
+  const name = agentDisplayName(agentName);
+  if (!text || !name || text.includes('[CRM_MEDIA:')) return text;
+  const normalized = normalizeAreaText(text);
+  const key = normalizeAreaText(name);
+  if (normalized.endsWith(key) &&
+      /(—|-|soy|sou)\s*[\p{L}]+$/iu.test(text)) return text;
+  if (normalized.startsWith('soy ' + key + ' ') ||
+      normalized.startsWith('sou ' + key + ' ') ||
+      normalized === 'soy ' + key || normalized === 'sou ' + key) return text;
+  if (normalized.startsWith(key + ' ') && /^[\p{L}]+:/u.test(text)) return text;
+  return text + '\n— ' + name;
+}
+
+// Send the derivation notice once per responsible+area, on the attending
+// channel (send callback supplied by each provider). Only for a live bot
+// reply: a confident (>=65%) assignment that just changed, a bot reply
+// that itself derives, or a just-assigned chat whose bot reply is the
+// first client-facing answer. History imports/reroutes never call this,
+// so old chats are not spammed. Human attention, an already-named agent,
+// an exact notice already in the thread, a human-send echo and an opted
+// -out contact all skip. Never throws: ingestion must not break.
+export async function maybeSendDerivationNotice(
+  {companyId, conversationId, routing = null, botText = '', send,
+   now = new Date()} = {}, queryFn) {
+  try {
+    if (typeof send !== 'function' || !companyId || !conversationId) {
+      return {sent: false, reason: 'no_channel'};
+    }
+    let row = null;
+    try {
+      const r = await queryFn(
+        `SELECT v.assignee_id,v.assignment_area,v.assignment_confidence,
+                v.assignment_source,v.assignment_updated_at,v.attention_mode,
+                v.contact_id,u.name AS assignee_name
+           FROM conversations v
+           LEFT JOIN users u ON u.id=v.assignee_id AND u.company_id=v.company_id
+          WHERE v.id=$1 AND v.company_id=$2`,
+        [conversationId, companyId]);
+      row = r.rows[0] || null;
+    } catch (e) {
+      if (!missingSchema(e)) throw e;
+      // Older schema (human-takeover/area SQL pending): fall back to the
+      // routing decision alone; no assignment columns means no notice.
+      if (!routing?.routed) return {sent: false, reason: 'sql_pending'};
+      row = {assignee_id: routing.agent_id, assignment_area: routing.area,
+        assignment_confidence: routing.confidence,
+        assignment_source: routing.source, assignee_name: routing.agent_name,
+        attention_mode: 'ai', assignment_updated_at: null, contact_id: null};
+    }
+    if (!row) return {sent: false, reason: 'not_found'};
+    const agentName = row.assignee_name ||
+      (routing?.routed && String(routing.agent_id) === String(row.assignee_id)
+        ? routing.agent_name : null);
+    const area = row.assignment_area || routing?.area || null;
+    const text = derivationMessage(agentName, area);
+    if (!row.assignee_id || !text) return {sent: false, reason: 'no_agent'};
+    const confidence = row.assignment_confidence ?? routing?.confidence;
+    if (confidence === null || confidence === undefined ||
+        Number(confidence) < AREA_MIN_CONFIDENCE) {
+      return {sent: false, reason: 'below_threshold'};
+    }
+    if (row.attention_mode === 'human') {
+      return {sent: false, reason: 'human_attention'};
+    }
+    if (botReplyNamesAgent(botText, agentName, area)) {
+      return {sent: false, reason: 'already_named'};
+    }
+    const assignedAt = row.assignment_updated_at
+      ? new Date(row.assignment_updated_at).getTime() : NaN;
+    const fresh = Number.isFinite(assignedAt) &&
+      Math.abs(now.getTime() - assignedAt) <= 30 * 60000;
+    if (!(routing?.routed && routing.changed) && !botReplyDerives(botText) &&
+        !fresh) {
+      return {sent: false, reason: 'stale_assignment'};
+    }
+    // A CRM human send echoed back by the provider is not a bot reply.
+    const echoText = String(botText || '').trim();
+    if (echoText) {
+      const echo = await queryFn(
+        `SELECT m.id FROM messages m
+           JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2
+          WHERE m.conversation_id=$1 AND m.direction='outbound'
+            AND m.sender_id IS NOT NULL AND m.body=$3
+            AND m.created_at >= now() - interval '10 minutes' LIMIT 1`,
+        [conversationId, companyId, echoText]).catch(() => ({rowCount: 0}));
+      if (echo.rowCount) return {sent: false, reason: 'human_echo'};
+    }
+    const already = await queryFn(
+      `SELECT m.id FROM messages m
+         JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2
+        WHERE m.conversation_id=$1 AND m.direction='outbound' AND m.body=$3
+        LIMIT 1`,
+      [conversationId, companyId, text]);
+    if (already.rowCount) return {sent: false, reason: 'already_sent'};
+    if (row.contact_id) {
+      const consent = await queryFn(
+        `SELECT opted_in FROM crm_contact_consents
+          WHERE company_id=$1 AND contact_id=$2 AND channel='whatsapp'`,
+        [companyId, row.contact_id]).catch(() => ({rows: []}));
+      if (consent.rows[0]?.opted_in === false) {
+        return {sent: false, reason: 'opted_out'};
+      }
+    }
+    await send(text);
+    return {sent: true, text, agent_name: agentDisplayName(agentName), area};
+  } catch (error) {
+    console.warn('[agent-area] derivation notice skipped:',
+      error?.code || error?.message);
+    return {sent: false, reason: 'send_failed'};
+  }
+}
+
 const missingSchema = error => ['42P01', '42703'].includes(error?.code);
 
 // Route one conversation after an inbound message. Never throws for a
@@ -484,8 +654,10 @@ export async function routeConversationByArea(
         reason, decision.confidence);
     }
     return {routed: true, agent_id: agent.id, agent_name: agent.name,
+      agent_display_name: agentDisplayName(agent.name),
+      derivation_message: derivationMessage(agent.name, decision.area),
       area: decision.area, confidence: decision.confidence, reason,
-      fallback, source};
+      fallback, source, changed};
   } catch (error) {
     if (missingSchema(error)) return {routed: false, reason: 'sql_pending'};
     throw error;

@@ -1,6 +1,7 @@
 import {createCipheriv, createDecipheriv, createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
-import {routeInboundByArea, routeConversationsByArea} from './agent-areas.js';
+import {routeInboundByArea, routeConversationsByArea,
+  maybeSendDerivationNotice, signHumanMessage} from './agent-areas.js';
 import {signedMediaPath} from './media-access.js';
 import {
   createKnjproClient, verifyKnjproSignature, normalizeKnjproWebhook,
@@ -274,7 +275,7 @@ export async function ensureKnjproContactConversation(companyId, {phone, name, l
 
 // Store one normalized KNJ event (inbound, bot outbound or status echo).
 // Idempotent by external_id='knjpro:{instance}:{message_id}'.
-export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true, touchNow = false} = {}) {
+export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true, touchNow = false, sendDerivation = null} = {}) {
   if (!event?.phone && !event?.lid) return {stored: false};
   const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
   if (!identity) return {stored: false};
@@ -328,17 +329,34 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   // a retry must assign instead of calculating and dropping the decision.
   const aiOutbound = event.direction === 'outbound' &&
     ['bot', 'ai', 'followup'].includes(event.origin);
+  let routing = null;
   if (touchNow && (event.direction === 'inbound' || aiOutbound) &&
       (stored || !identity.assignee_id)) {
     // The attending AI manages the assignment event end to end: inbound
     // classifies by its text; a bot reply's named sector (Bazar) is the
     // truth and mandates over generic inbound keywords.
-    await routeInboundByArea({companyId, conversationId: identity.conversation_id,
+    routing = await routeInboundByArea({companyId, conversationId: identity.conversation_id,
       text: event.direction === 'inbound' ? event.body : '',
       botText: aiOutbound ? event.body : '',
       signal: event.routing || null}, queryFn);
   }
-  return {stored, ...identity};
+  // Derivation identity: a live KNJ bot reply that assigns/derives must
+  // tell the client the responsible's real name + area. The bot reply is
+  // already sent, so this is one short follow-up on the same channel,
+  // without pausing the AI. No agent -> nothing is invented or sent.
+  let derivation = null;
+  if (touchNow && aiOutbound && identity.phone) {
+    derivation = await maybeSendDerivationNotice(
+      {companyId, conversationId: identity.conversation_id, routing,
+       botText: event.body,
+       send: sendDerivation || (async text => {
+         const externalId = await sendKnjproText(companyId, identity.phone, text);
+         await insertKnjproOutboundMessage(
+           {conversationId: identity.conversation_id, senderId: null,
+            body: text, externalId, origin: 'bot'}, queryFn);
+       })}, queryFn);
+  }
+  return {stored, ...identity, ...(derivation ? {derivation} : {})};
 }
 
 export async function storeKnjproStatus(event, queryFn = query) {
@@ -795,16 +813,18 @@ export function registerKnjproSend(app, auth) {
     const number = normalizeKnjproPhone(c.phone);
     if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
     if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+    // Human takeover reply: short signature with the agent's real name.
+    const signed = signHumanMessage(body, req.user.name);
     let external;
     // pause_ai:true pauses the AI atomically with the human send in KNJ:
     // no window for a double AI+human reply.
-    try { external = await sendKnjproText(req.user.company_id, number, body.trim(), {pauseAi: true}); }
+    try { external = await sendKnjproText(req.user.company_id, number, signed, {pauseAi: true}); }
     catch (e) { return sendError(res, e); }
     const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
     const {markHumanReply} = await import('./human-takeover.js');
     await markHumanReply({companyId: req.user.company_id, conversationId: req.params.id, userId: req.user.id}, query);
     const saved = await insertKnjproOutboundMessage(
-      {conversationId: req.params.id, senderId: req.user.id, body: body.trim(), externalId: external, origin: 'human'});
+      {conversationId: req.params.id, senderId: req.user.id, body: signed, externalId: external, origin: 'human'});
     await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
     res.status(201).json({...saved, ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
   }));
