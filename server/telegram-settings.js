@@ -41,12 +41,13 @@ export function formatAccessMessage({success,user,attemptedEmail,companyName,met
 }
 
 export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.fetch,env=process.env,now=()=>Date.now(),logger=console}={}){
- const token=()=>String(env.TELEGRAM_BOT_TOKEN||'').trim();
+ const cleanEnv=v=>String(v||'').trim().replace(/^["']|["']$/g,'').trim();
+ const token=()=>cleanEnv(env.TELEGRAM_BOT_TOKEN);
  // Platform destination receives EVERY access (all users/companies).
  // TELEGRAM_CHAT_ID is the legacy name for that same platform destination;
  // it is never used as a company fallback, so one company's contacts or
  // opportunities cannot leak into another company's chat.
- const platformChatId=()=>String(env.TELEGRAM_PLATFORM_CHAT_ID||env.TELEGRAM_CHAT_ID||'').trim();
+ const platformChatId=()=>cleanEnv(env.TELEGRAM_PLATFORM_CHAT_ID||env.TELEGRAM_CHAT_ID);
  const recent=new Map(); // dedupe/anti-spam, per process
  const prune=t=>{for(const [k,v] of recent)if(t-v>10*60_000)recent.delete(k)};
  async function preferences(companyId){
@@ -63,7 +64,7 @@ export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.
  async function deliver(message,chatId){
   if(!token()||!validChatId(chatId))return {ok:false,error:'Telegram no configurado (falta TELEGRAM_BOT_TOKEN o chat de destino)'};
   let response;
-  try{response=await fetchFn('https://api.telegram.org/bot'+token()+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:chatId,text:message,disable_web_page_preview:true}),signal:AbortSignal.timeout(10000)})}
+  try{response=await fetchFn('https://api.telegram.org/bot'+token()+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:chatId,text:message,disable_web_page_preview:true}),signal:AbortSignal.timeout(4000)})}
   catch{return {ok:false,error:'Telegram connection failed'}}
   if(!response.ok)return {ok:false,error:'Telegram rejected the message',provider_status:response.status};
   return {ok:true};
@@ -92,19 +93,26 @@ export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.
    const t=now();prune(t);
    const identity=String(user?.id||attemptedEmail||'unknown').toLowerCase();
    const fingerprint=createHash('sha256').update([kind,success?'ok':'fail',identity,meta.ip||'',meta.userAgent||''].join('|')).digest('hex').slice(0,24);
-   const windowMs=success?60_000:5*60_000;
-   if(recent.has(fingerprint)&&t-recent.get(fingerprint)<windowMs)return {delivered:0,suppressed:true};
-   recent.set(fingerprint,t);
+   // A successful login is a real access and ALWAYS notifies: a session
+   // refresh never reaches the login route, so it cannot duplicate, and
+   // anti-spam must never suppress a real access. Only identical failed
+   // attempts inside a short window are collapsed against brute-force spam.
+   if(!success&&recent.has(fingerprint)&&t-recent.get(fingerprint)<60_000)return {delivered:0,suppressed:true};
    const destinations=new Set();
+   // Platform destination first and unconditional: every user, company and
+   // role, with no per-company opt-in. Company chat is only an extra copy.
    if(validChatId(platformChatId()))destinations.add(platformChatId());
    const cid=companyId||user?.company_id||null;
    if(cid){
-    const pref=await preferences(cid);
-    if(pref.enabled&&pref.events.includes('security_access')&&validChatId(pref.chat_id))destinations.add(String(pref.chat_id));
+    try{
+     const pref=await preferences(cid);
+     if(pref.enabled&&pref.events.includes('security_access')&&validChatId(pref.chat_id))destinations.add(String(pref.chat_id));
+    }catch(e){logger.warn('Telegram company preferences unavailable, platform destination still notified:',e.code||e.message)}
    }
    if(!token()||destinations.size===0){
-    logger.warn('Telegram access notification skipped: no destination configured (set TELEGRAM_BOT_TOKEN + TELEGRAM_PLATFORM_CHAT_ID, or enable Telegram in the company panel)');
-    return {delivered:0,configured:false};
+    const missing=[!token()?'TELEGRAM_BOT_TOKEN':null,destinations.size===0?'TELEGRAM_PLATFORM_CHAT_ID':null].filter(Boolean).join(' + ');
+    logger.warn('Telegram access notification NOT sent: missing '+missing+' in Coolify environment (redeploy after setting)');
+    return {delivered:0,configured:false,missing};
    }
    const message=formatAccessMessage({success,user,attemptedEmail,companyName:name||await companyName(cid),meta,at:new Date(t),kind});
    let delivered=0;
@@ -112,6 +120,7 @@ export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.
     const result=await deliver(message,chatId);
     if(result.ok)delivered++;else logger.warn('Telegram access notification not delivered:',result.error,result.provider_status||'');
    }
+   if(!success&&delivered>0)recent.set(fingerprint,t);
    return {delivered,configured:true};
   }catch(e){logger.warn('Telegram access notification error:',e.code||e.message);return {delivered:0}}
  }
@@ -138,7 +147,7 @@ export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.
     chat_configured:validChatId(pref.chat_id),chat_id:pref.chat_id||'',
     platform_chat_configured:platformConfigured,
     ...(globalAdmin?{platform_chat_id:platformChatId()}:{}),
-    access_notifications:{active:!!token()&&(platformConfigured||companyConfigured),platform_configured:platformConfigured,company_configured:companyConfigured},
+    access_notifications:{active:!!token()&&platformConfigured,platform_configured:platformConfigured,company_configured:companyConfigured,missing:[!token()?'TELEGRAM_BOT_TOKEN':null,!platformConfigured?'TELEGRAM_PLATFORM_CHAT_ID':null].filter(Boolean),setup:'Cargá TELEGRAM_BOT_TOKEN y TELEGRAM_PLATFORM_CHAT_ID en Coolify (Environment Variables) y redeploy: todo acceso de cualquier usuario avisa a ese destino global, sin activar nada por empresa.'},
     migration_required:!!pref.migration_required});
   }));
   app.put('/api/settings/telegram',auth,guard,wrap(async(req,res)=>{
