@@ -6,9 +6,9 @@ const permitted=(req,res,next)=>['owner','manager'].includes(req.user.role)?next
 export function registerModuleRoutes(app,auth){
  const r=Router();r.use(auth);
  r.get('/reports',safe(async(req,res)=>{
- const c=req.user.company_id,scope=req.user.role==='agent'?' AND owner_id=$2':'',args=req.user.role==='agent'?[c,req.user.id]:[c];
+ const c=req.user.company_id,scope=req.user.role==='agent'?' AND owner_id=$2':'',contactScope=req.user.role==='agent'?' AND (owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=contacts.id AND cv.company_id=contacts.company_id AND cv.assignee_id=$2))':'',args=req.user.role==='agent'?[c,req.user.id]:[c];
  const [contacts,deals,tasks,appointments,stages,agents]=await Promise.all([
- query('SELECT count(*)::int n,coalesce(source,\'Unknown\') source FROM contacts WHERE company_id=$1'+scope+' GROUP BY source ORDER BY n DESC',args),
+ query('SELECT count(*)::int n,coalesce(source,\'Unknown\') source FROM contacts WHERE company_id=$1'+contactScope+' GROUP BY source ORDER BY n DESC',args),
  query('SELECT status,count(*)::int n,coalesce(sum(value),0)::float amount FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL'+scope+' GROUP BY status',args),
  query('SELECT completed,count(*)::int n FROM tasks WHERE company_id=$1'+scope+' GROUP BY completed',args),
  query('SELECT count(*)::int n FROM appointments WHERE company_id=$1'+scope+' AND start_at>=now() AND status=\'scheduled\'',args),
@@ -61,7 +61,7 @@ export function registerModuleRoutes(app,auth){
   if(!x.rowCount)return res.sendStatus(404);
   res.json({deleted:true,id:x.rows[0].id});
  }));
- r.get('/reviews',safe(async(req,res)=>{const x=await query('SELECT r.*,c.name contact_name FROM crm_review_requests r JOIN contacts c ON c.id=r.contact_id WHERE r.company_id=$1'+(req.user.role==='agent'?' AND c.owner_id=$2':'')+' ORDER BY r.created_at DESC',[req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])]);res.json(x.rows)}));
- r.post('/reviews',safe(async(req,res)=>{const {contact_id,platform='google',review_url=null}=req.body;if(!['google','facebook','other'].includes(platform)||review_url&&(!/^https:\/\//.test(review_url)||review_url.length>2000))return res.status(400).json({error:'Invalid review request'});const c=await query('SELECT id FROM contacts WHERE id=$1 AND company_id=$2'+(req.user.role==='agent'?' AND owner_id=$3':''),[contact_id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])]);if(!c.rowCount)return res.status(404).json({error:'Contact not found'});const x=await query('INSERT INTO crm_review_requests(company_id,contact_id,platform,review_url) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,contact_id,platform,review_url]);res.status(201).json(x.rows[0])}));
+ r.get('/reviews',safe(async(req,res)=>{const x=await query('SELECT r.*,c.name contact_name FROM crm_review_requests r JOIN contacts c ON c.id=r.contact_id WHERE r.company_id=$1'+(req.user.role==='agent'?' AND (c.owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=c.id AND cv.company_id=c.company_id AND cv.assignee_id=$2))':'')+' ORDER BY r.created_at DESC',[req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])]);res.json(x.rows)}));
+ r.post('/reviews',safe(async(req,res)=>{const {contact_id,platform='google',review_url=null}=req.body;if(!['google','facebook','other'].includes(platform)||review_url&&(!/^https:\/\//.test(review_url)||review_url.length>2000))return res.status(400).json({error:'Invalid review request'});const c=await query('SELECT id FROM contacts WHERE id=$1 AND company_id=$2'+(req.user.role==='agent'?' AND (owner_id=$3 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=contacts.id AND cv.company_id=contacts.company_id AND cv.assignee_id=$3))':''),[contact_id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])]);if(!c.rowCount)return res.status(404).json({error:'Contact not found'});const x=await query('INSERT INTO crm_review_requests(company_id,contact_id,platform,review_url) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,contact_id,platform,review_url]);res.status(201).json(x.rows[0])}));
  app.use('/api',r);
 }
