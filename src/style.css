@@ -1617,3 +1617,99 @@ body,#root{width:100%;max-width:100%;min-width:0;overflow-x:clip}
  .app .wa-layout .wa-attach-btn>span:nth-child(2){display:none}
  .app .wa-layout .wa-attach-btn{padding:9px 10px}
 }
+
+/* Chat UI v2: hierarchy, breathing room and WhatsApp profile photos.
+   Presentation only: every action from the grouped-menus pass stays in
+   the same place (attach menu, message menu, header menu, AI bar). */
+.app .wa-layout{gap:10px}
+.app .wa-layout .wa-rr{padding:7px 14px;border-radius:12px;min-height:44px}
+.app .wa-layout .wa-inbox{border-radius:16px;box-shadow:0 10px 32px rgba(10,25,47,.08)}
+.app .wa-layout .wa-list-top{padding:16px 16px 10px}
+.app .wa-layout .wa-list-top h2{font-size:18px;letter-spacing:-.3px}
+.app .wa-layout .wa-icon{width:44px;height:44px;min-width:44px}
+.app .wa-layout .wa-search{margin:0 12px 10px;min-height:44px;border-radius:12px}
+.app .wa-layout .wa-search input{min-height:44px;font-size:13px}
+.app .wa-layout .wa-filters{padding:0 12px 12px;gap:6px}
+.app .wa-layout .wa-filters button{min-height:40px;padding:8px 14px;border-radius:999px;font-weight:650}
+.app .wa-layout .wa-thread{gap:11px;padding:12px 14px;min-height:68px;box-shadow:inset 3px 0 0 transparent}
+.app .wa-layout .wa-thread.active{box-shadow:inset 3px 0 0 #0284c7}
+.app .wa-layout .wa-thread-title b{font-size:13.5px;font-weight:650}
+.app .wa-layout .wa-thread.wa-unread .wa-thread-title b{font-weight:850}
+.app .wa-layout .wa-thread.wa-unread .wa-thread-preview{color:var(--wa-text);font-weight:600}
+.app .wa-layout .wa-thread-title time{font-size:11px;font-variant-numeric:tabular-nums}
+.app .wa-layout .wa-thread-preview{margin-top:3px;font-size:12px;gap:6px}
+.app .wa-layout .wa-thread-preview em{min-width:20px;height:20px;display:grid;place-items:center;font-weight:800}
+.app .wa-layout .wa-assignee-badge{max-width:46%;font-size:10.5px;padding:2px 8px}
+.app .wa-layout .wa-empty-list{padding:36px 18px;line-height:1.55}
+/* Avatar: initials behind, WhatsApp photo covering when it loads. */
+.app .wa-layout .wa-avatar{position:relative;overflow:hidden;flex-shrink:0;width:44px;height:44px;font-size:17px}
+.app .wa-layout .wa-avatar>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:inherit}
+.app .wa-layout .wa-chat-head{gap:10px;padding:10px 14px}
+.app .wa-layout .wa-chat-identity strong{font-size:15px;letter-spacing:-.2px}
+.app .wa-layout .wa-chat-identity small{margin-top:2px;font-size:11.5px}
+.app .wa-layout .wa-chat-identity .wa-assignee-badge{display:inline-flex;width:fit-content;max-width:100%;margin-top:4px}
+.app .wa-layout .wa-owner{gap:2px}
+.app .wa-layout .wa-owner select{min-height:44px;border-radius:10px;font-size:12px;padding:8px 10px}
+.app .wa-layout .wa-ai-bar{gap:7px;padding:8px 14px}
+.app .wa-layout .wa-ai-status{flex:1 1 auto;display:inline-flex;align-items:center;width:fit-content;max-width:100%;padding:6px 11px;border-radius:999px;background:var(--wa-raised);font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.app .wa-layout .wa-ai-bar .wa-stock-trigger{min-height:44px;padding:8px 14px;font-size:12px;font-weight:700}
+.app .wa-layout .wa-messages{gap:8px;padding:18px 5%;scrollbar-width:thin}
+.app .wa-layout .wa-day{position:sticky;top:2px;z-index:2;margin:10px 0 4px}
+.app .wa-layout .wa-day span{border-radius:999px;padding:5px 12px;font-size:11px;font-weight:650;box-shadow:0 1px 4px rgba(10,25,47,.14)}
+.app .wa-layout .wa-bubble{max-width:min(68%,560px);padding:9px 12px 7px;border-radius:12px;box-shadow:0 1px 2px rgba(10,25,47,.14)}
+.app .wa-layout .wa-in{border-top-left-radius:4px}
+.app .wa-layout .wa-out{border-top-right-radius:4px}
+.app .wa-layout .wa-bubble p{font-size:13.5px;line-height:1.5}
+.app .wa-layout .wa-sender{font-size:11px;margin-bottom:2px}
+.app .wa-layout .wa-meta{float:right;margin:8px 0 0 10px;font-size:10.5px;font-variant-numeric:tabular-nums}
+.app .wa-layout .wa-bubble-actions{margin-left:2px}
+.app .wa-layout .wa-kebab-msg{opacity:.5}
+.app .wa-layout .wa-bubble:hover .wa-kebab-msg,.app .wa-layout .wa-kebab-msg:focus-visible,.app .wa-layout .wa-kebab-msg[aria-expanded="true"]{opacity:1}
+.app .wa-layout .wa-quoted{border-radius:8px;padding:7px 9px}
+.app .wa-layout .wa-reaction-chip{border-radius:999px;padding:2px 8px}
+.app .wa-layout .wa-compose{padding:10px 14px 12px}
+.app .wa-layout .wa-compose-tools{gap:8px;margin-bottom:8px}
+.app .wa-layout .wa-compose-mode{border-radius:12px;padding:3px}
+.app .wa-layout .wa-compose-mode button{min-height:42px;border-radius:9px;padding:8px 14px;font-size:12.5px}
+.app .wa-layout .wa-attach-btn{min-height:48px;border-radius:999px}
+.app .wa-layout .wa-compose-row{gap:8px;align-items:flex-end}
+.app .wa-layout .wa-compose-row textarea{min-height:48px;max-height:150px;padding:13px 16px;border-radius:24px;font-size:13.5px;line-height:1.45;field-sizing:content}
+.app .wa-layout .wa-compose-internal textarea{background:#fff8e1;border-color:#e3c878}
+:root[data-theme="dark"] .app .wa-layout .wa-compose-internal textarea{background:#3d3418;border-color:#8a7433}
+.app .wa-layout .wa-compose-row .wa-send{min-height:48px;border-radius:999px;padding:10px 18px}
+.app .wa-layout .wa-quote-banner{border-radius:12px;margin:0 0 8px}
+.app .wa-layout .wa-welcome{padding:32px 20px}
+.app .wa-layout .wa-threads,.app .wa-layout .wa-messages{scrollbar-width:thin}
+@media(max-width:900px){
+ .app .wa-layout .wa-bubble{max-width:78%}
+}
+@media(max-width:650px){
+ .app .wa-layout .wa-chat-head{padding:8px 10px;gap:8px}
+ .app .wa-layout .wa-chat-head .wa-avatar{width:40px;height:40px;font-size:15px}
+ .app .wa-layout .wa-chat-identity{flex:1 1 120px}
+ .app .wa-layout .wa-owner select{max-width:112px}
+ .app .wa-layout .wa-ai-bar{padding:8px 10px}
+ .app .wa-layout .wa-ai-status{flex:1 1 100%}
+ .app .wa-layout .wa-ai-bar .wa-stock-trigger{flex:1 1 0;padding:8px 6px}
+ .app .wa-layout .wa-messages{padding:14px 12px}
+ .app .wa-layout .wa-bubble{max-width:88%}
+ .app .wa-layout .wa-kebab-msg{opacity:.65}
+ .app .wa-layout .wa-compose{padding:9px 10px calc(10px + env(safe-area-inset-bottom,0px))}
+ .app .wa-layout .wa-compose-mode button{padding:8px 6px;font-size:12px}
+ .app .wa-layout .wa-thread{padding:11px 12px}
+}
+@media(prefers-reduced-motion:reduce){
+ .app .wa-layout *{transition:none!important}
+}
+.app .wa-layout .wa-thread-preview>span:first-child{flex:1 1 auto;min-width:0}
+.app .wa-layout .wa-thread-preview .wa-assignee-badge{flex-shrink:0}
+.app .wa-layout .wa-bubble{position:relative}
+.app .wa-layout .wa-bubble:has(.wa-bubble-actions){padding-right:38px}
+.app .wa-layout .wa-bubble-actions{position:absolute;top:1px;right:2px;margin:0}
+.app .wa-layout .wa-sender{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:650px){
+ .app .wa-layout .wa-kebab{width:44px;height:44px;min-width:44px}
+ .app .wa-layout .wa-owner select{max-width:94px}
+ .app .wa-layout .wa-chat-identity{flex:1 1 92px}
+}
+.app .wa-layout .wa-thread-preview{flex-wrap:nowrap}
