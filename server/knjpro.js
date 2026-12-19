@@ -493,6 +493,17 @@ export function normalizeKnjproWebhook(payload) {
     body,
     media_url,
     origin: knjproOrigin(m, payload, event, direction),
+    // Optional bot routing signal for agent-area assignment.
+    routing: (() => {
+      const r = (m.routing && typeof m.routing === 'object' ? m.routing : null) ||
+        (payload.routing && typeof payload.routing === 'object' ? payload.routing : null) || {};
+      const area = firstString(r.area, r.department, r.intent, m.area, m.department,
+        m.intent, payload.area, payload.department, payload.intent);
+      const confidence = Number(r.confidence ?? m.routing_confidence ??
+        m.intent_confidence ?? payload.routing_confidence);
+      return area ? {area: area.slice(0, 60),
+        confidence: Number.isFinite(confidence) ? confidence : null} : null;
+    })(),
     status: typeof (m.status ?? payload.status) === 'string' ? String(m.status ?? payload.status).slice(0, 40) : null,
     created_at: parseKnjproTimestamp(m.created_at, m.timestamp, m.ts, payload.created_at, payload.timestamp)
   };

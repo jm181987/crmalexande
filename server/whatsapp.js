@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {query} from './db.js';
+import {routeInboundByArea} from './agent-areas.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const configured=()=>Boolean(process.env.WHATSAPP_APP_SECRET&&process.env.WHATSAPP_VERIFY_TOKEN&&process.env.WHATSAPP_ACCESS_TOKEN&&process.env.WHATSAPP_PHONE_NUMBER_ID&&process.env.WHATSAPP_COMPANY_ID);
 const authSignature=(raw,signature)=>{if(!process.env.WHATSAPP_APP_SECRET||!signature?.startsWith('sha256='))return false;const expected='sha256='+crypto.createHmac('sha256',process.env.WHATSAPP_APP_SECRET).update(raw).digest('hex');const a=Buffer.from(expected),b=Buffer.from(signature);return a.length===b.length&&crypto.timingSafeEqual(a,b)};
@@ -22,7 +23,7 @@ export function registerWhatsApp(app,auth){
  if(!conv.rowCount)conv=await query("INSERT INTO conversations(company_id,contact_id,channel,external_id) VALUES($1,$2,'whatsapp',$3) RETURNING id",[company,contact.rows[0].id,phone]);
  const body=m.type==='text'?m.text?.body||'':('[WhatsApp '+String(m.type||'unknown')+' message]');
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,'inbound',$2,$3) ON CONFLICT DO NOTHING RETURNING id",[conv.rows[0].id,body.slice(0,10000),m.id]);
- if(saved.rowCount)await query('UPDATE conversations SET unread_count=unread_count+1,updated_at=now() WHERE id=$1',[conv.rows[0].id]);
+ if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+1,updated_at=now() WHERE id=$1',[conv.rows[0].id]);await routeInboundByArea({companyId:company,conversationId:conv.rows[0].id,text:body},query)}
  }
  }
  res.sendStatus(200);

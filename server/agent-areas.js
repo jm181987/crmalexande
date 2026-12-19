@@ -1,0 +1,399 @@
+// Agent-area routing: each agent (role='agent') represents an area
+// (Ventas, Soporte, Cobranzas, ...). Inbound conversations are classified
+// against per-company keyword rules plus an optional bot signal; only a
+// confident match is auto-assigned. Anything else stays in the general
+// queue (unassigned) — never assigned at random. Manual assignment always
+// wins (assignment_manual). Everything is scoped by company_id and the
+// feature degrades to a no-op until scripts/agent-area-routing.sql runs
+// in the CRM Zarko database.
+
+export const DEFAULT_AREA_RULES = [
+  {area: 'Ventas', enabled: true, priority: 10, keywords: [
+    'precio', 'precios', 'comprar', 'compra', 'cotizacion', 'presupuesto',
+    'catalogo', 'quiero contratar', 'vendas', 'preco', 'comprar', 'orcamento',
+    'price', 'buy', 'quote', 'catalog']},
+  {area: 'Soporte', enabled: true, priority: 10, keywords: [
+    'soporte', 'no funciona', 'error', 'problema', 'ayuda tecnica',
+    'suporte', 'nao funciona', 'problema tecnico', 'support', 'not working',
+    'broken', 'help']},
+  {area: 'Cobranzas', enabled: true, priority: 10, keywords: [
+    'factura', 'pago', 'pagar', 'deuda', 'cobranza', 'vencimiento',
+    'fatura', 'pagamento', 'cobranca', 'boleto', 'invoice', 'payment',
+    'billing', 'overdue']}
+];
+
+export const normalizeAreaText = value => String(value || '')
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+export const areaKey = value => normalizeAreaText(value).replace(/\s+/g, '-');
+
+export function cleanAreaName(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const name = String(value).trim().replace(/\s+/g, ' ').slice(0, 60);
+  return name || null;
+}
+
+export function cleanAreaList(value) {
+  const raw = Array.isArray(value) ? value
+    : typeof value === 'string' ? value.split(',') : [];
+  const seen = new Set(), out = [];
+  for (const item of raw) {
+    const name = cleanAreaName(item);
+    if (!name || seen.has(areaKey(name))) continue;
+    seen.add(areaKey(name));
+    out.push(name);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+export function cleanKeywords(value) {
+  const raw = Array.isArray(value) ? value
+    : typeof value === 'string' ? value.split(/[,\n;]/) : [];
+  const seen = new Set(), out = [];
+  for (const item of raw) {
+    const kw = String(item || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    const key = normalizeAreaText(kw);
+    if (!kw || !key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(kw);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+// Pure classifier. rules: [{area, keywords, enabled, priority}].
+// signal: optional bot hint {area, confidence} (KNJ webhook metadata).
+// Returns {area, confidence, matched, source} or null when nothing matches.
+export function classifyConversation({text = '', rules = [], signal = null} = {}) {
+  const haystack = ' ' + normalizeAreaText(text) + ' ';
+  const scored = [];
+  for (const rule of rules || []) {
+    if (!rule || rule.enabled === false) continue;
+    const area = cleanAreaName(rule.area ?? rule.area_name);
+    if (!area) continue;
+    const matched = [];
+    let score = 0;
+    for (const keyword of cleanKeywords(rule.keywords)) {
+      const needle = normalizeAreaText(keyword);
+      if (!needle) continue;
+      if (haystack.includes(' ' + needle + ' ') ||
+          (needle.length >= 5 && haystack.includes(needle))) {
+        matched.push(keyword);
+        score += needle.includes(' ') ? 2 : 1;
+      }
+    }
+    if (score > 0) scored.push({area, score, matched,
+      priority: Number(rule.priority) || 0});
+  }
+  scored.sort((a, b) => b.score - a.score || b.priority - a.priority ||
+    a.area.localeCompare(b.area));
+
+  let best = null;
+  if (scored.length) {
+    const [top, second] = scored;
+    const ambiguity = second ? second.score / top.score : 0;
+    const confidence = Math.min(0.97,
+      0.58 + 0.14 * Math.min(top.score, 3) - 0.18 * ambiguity);
+    best = {area: top.area, confidence: Number(confidence.toFixed(3)),
+      matched: top.matched, source: 'keywords'};
+  }
+
+  const signalArea = cleanAreaName(signal?.area);
+  if (signalArea) {
+    const raw = Number(signal?.confidence);
+    const signalConfidence = Number.isFinite(raw)
+      ? Math.min(0.99, Math.max(0, raw > 1 ? raw / 100 : raw)) : 0.8;
+    if (!best || areaKey(best.area) === areaKey(signalArea)) {
+      best = {area: best?.area || signalArea,
+        confidence: Math.max(best?.confidence || 0, signalConfidence),
+        matched: best?.matched || [], source: best ? 'keywords+bot' : 'bot'};
+    } else if (signalConfidence > best.confidence) {
+      best = {area: signalArea, confidence: signalConfidence,
+        matched: [], source: 'bot'};
+    }
+  }
+  return best;
+}
+
+// Primary-area agents first, then secondary; least open conversations wins,
+// name/id break ties deterministically. Only agents of the same company are
+// ever passed in (the query filters by company_id).
+export function chooseAreaAgent(agents = [], area) {
+  const key = areaKey(area);
+  if (!key) return null;
+  const candidates = (agents || []).filter(a => a && a.role === 'agent' &&
+    a.is_active !== false).map(a => {
+    const primary = areaKey(a.agent_area || a.area) === key;
+    const secondary = cleanAreaList(a.agent_secondary_areas || a.secondary_areas)
+      .some(name => areaKey(name) === key);
+    return primary || secondary
+      ? {...a, _rank: primary ? 0 : 1,
+         _load: Number(a.open_conversations ?? a.open_count) || 0}
+      : null;
+  }).filter(Boolean);
+  candidates.sort((a, b) => a._rank - b._rank || a._load - b._load ||
+    String(a.name || '').localeCompare(String(b.name || '')) ||
+    String(a.id).localeCompare(String(b.id)));
+  return candidates[0] || null;
+}
+
+const missingSchema = error => ['42P01', '42703'].includes(error?.code);
+
+// Route one conversation after an inbound message. Never throws for a
+// missing schema (SQL not applied yet) and never overrides a manual
+// assignment. Returns a small decision record for logging/tests.
+export async function routeConversationByArea(
+  {companyId, conversationId, text = '', signal = null}, queryFn) {
+  try {
+    const settings = await queryFn(
+      'SELECT enabled,min_confidence FROM public.crm_agent_area_settings WHERE company_id=$1',
+      [companyId]);
+    if (!settings.rows[0]?.enabled) return {routed: false, reason: 'disabled'};
+    const minConfidence = Number(settings.rows[0].min_confidence) || 0.65;
+
+    const conv = await queryFn(
+      `SELECT id,contact_id,assignee_id,assignment_area,assignment_source,
+              assignment_manual
+         FROM conversations WHERE id=$1 AND company_id=$2`,
+      [conversationId, companyId]);
+    if (!conv.rowCount) return {routed: false, reason: 'not_found'};
+    const current = conv.rows[0];
+    if (current.assignment_manual) return {routed: false, reason: 'manual'};
+
+    // Classify with a little context: the last few inbound messages.
+    let context = String(text || '');
+    try {
+      const recent = await queryFn(
+        `SELECT body FROM messages WHERE conversation_id=$1 AND direction='inbound'
+          ORDER BY created_at DESC,id DESC LIMIT 5`, [conversationId]);
+      const bodies = recent.rows.map(r => r.body).reverse().filter(Boolean);
+      if (bodies.length) context = bodies.join('\n');
+    } catch { /* latest text alone is enough */ }
+
+    const [rules, agents] = await Promise.all([
+      queryFn(
+        `SELECT area_name AS area,keywords,enabled,priority
+           FROM public.crm_agent_area_rules
+          WHERE company_id=$1 AND enabled=true ORDER BY priority DESC,area_name`,
+        [companyId]),
+      queryFn(
+        `SELECT u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas,
+                count(v.id) FILTER (WHERE v.status='open')::int AS open_conversations
+           FROM users u
+           LEFT JOIN conversations v
+             ON v.assignee_id=u.id AND v.company_id=u.company_id
+          WHERE u.company_id=$1 AND u.role='agent' AND u.is_active=true
+          GROUP BY u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas`,
+        [companyId])
+    ]);
+
+    const decision = classifyConversation(
+      {text: context, rules: rules.rows, signal});
+    const confident = decision && decision.confidence >= minConfidence;
+
+    if (!confident) {
+      // No confident area: general queue. Only undo an automatic round-robin
+      // pick; an existing human-chosen owner is never silently removed, and
+      // a previously routed conversation keeps its agent on vague follow-ups.
+      if (current.assignment_source === 'round_robin' && current.assignee_id) {
+        await queryFn(
+          `UPDATE conversations
+              SET assignee_id=NULL,assignment_area=NULL,
+                  assignment_source='general_queue',
+                  assignment_reason=$3,assignment_confidence=$4,
+                  assignment_updated_at=now(),updated_at=now()
+            WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+          [conversationId, companyId,
+           'Sin área clara: cola general',
+           decision?.confidence ?? null]);
+        await recordEvent(queryFn, companyId, conversationId, null, null,
+          'general_queue', 'Sin área clara: cola general',
+          decision?.confidence ?? null);
+        return {routed: false, reason: 'general_queue', decision};
+      }
+      return {routed: false, reason: 'low_confidence', decision};
+    }
+
+    const agent = chooseAreaAgent(agents.rows, decision.area);
+    const reason = decision.matched.length
+      ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
+      : 'Área ' + decision.area + ' · señal del bot';
+    if (!agent) {
+      const clear = ['round_robin', 'area', 'area_unassigned', null, undefined]
+        .includes(current.assignment_source);
+      await queryFn(
+        `UPDATE conversations
+            SET assignee_id=CASE WHEN $5 THEN NULL ELSE assignee_id END,
+                assignment_area=$3,assignment_source='area_unassigned',
+                assignment_reason=$4,assignment_confidence=$6,
+                assignment_updated_at=now(),updated_at=now()
+          WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+        [conversationId, companyId, decision.area,
+         reason + ' · sin agente en el área', clear, decision.confidence]);
+      if (current.assignment_area !== decision.area || current.assignee_id) {
+        await recordEvent(queryFn, companyId, conversationId, null,
+          decision.area, 'area_unassigned',
+          reason + ' · sin agente en el área', decision.confidence);
+      }
+      return {routed: false, reason: 'no_agent', decision};
+    }
+
+    const changed = String(current.assignee_id || '') !== String(agent.id) ||
+      current.assignment_area !== decision.area;
+    await queryFn(
+      `UPDATE conversations
+          SET assignee_id=$3,assignment_area=$4,assignment_source='area',
+              assignment_reason=$5,assignment_confidence=$6,
+              assignment_updated_at=now(),updated_at=now()
+        WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+      [conversationId, companyId, agent.id, decision.area, reason,
+       decision.confidence]);
+    await queryFn(
+      'UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
+      [current.contact_id, agent.id, companyId]).catch(() => {});
+    if (changed) {
+      await recordEvent(queryFn, companyId, conversationId, agent.id,
+        decision.area, decision.source, reason, decision.confidence);
+    }
+    return {routed: true, agent_id: agent.id, agent_name: agent.name,
+      area: decision.area, confidence: decision.confidence, reason};
+  } catch (error) {
+    if (missingSchema(error)) return {routed: false, reason: 'sql_pending'};
+    throw error;
+  }
+}
+
+async function recordEvent(queryFn, companyId, conversationId, assigneeId,
+  area, source, reason, confidence) {
+  try {
+    await queryFn(
+      `INSERT INTO public.crm_assignment_events
+         (company_id,conversation_id,assignee_id,area,source,reason,confidence)
+       VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [companyId, conversationId, assigneeId, area, source, reason, confidence]);
+  } catch { /* audit table optional until the SQL runs */ }
+}
+
+// Fire-and-forget wrapper for webhook paths: routing must never break
+// message ingestion for any provider.
+export function routeInboundByArea(args, queryFn) {
+  return routeConversationByArea(args, queryFn).catch(error => {
+    console.warn('[agent-area] routing skipped:', error?.code || error?.message);
+    return {routed: false, reason: 'error'};
+  });
+}
+
+export async function readAgentAreaConfig(companyId, queryFn) {
+  try {
+    const [settings, rules, agents] = await Promise.all([
+      queryFn('SELECT enabled,min_confidence FROM public.crm_agent_area_settings WHERE company_id=$1',
+        [companyId]),
+      queryFn(`SELECT area_name AS area,keywords,enabled,priority
+                 FROM public.crm_agent_area_rules WHERE company_id=$1
+                ORDER BY priority DESC,area_name`, [companyId]),
+      queryFn(`SELECT id,name,role,agent_area,agent_secondary_areas
+                 FROM users WHERE company_id=$1 AND role='agent' AND is_active=true
+                ORDER BY name`, [companyId])
+    ]);
+    return {sql_ready: true,
+      enabled: settings.rows[0]?.enabled === true,
+      min_confidence: Number(settings.rows[0]?.min_confidence) || 0.65,
+      rules: rules.rows.length ? rules.rows : DEFAULT_AREA_RULES,
+      rules_saved: rules.rows.length > 0,
+      agents: agents.rows};
+  } catch (error) {
+    if (!missingSchema(error)) throw error;
+    return {sql_ready: false, enabled: false, min_confidence: 0.65,
+      rules: DEFAULT_AREA_RULES, rules_saved: false, agents: []};
+  }
+}
+
+export function validateAgentAreaConfig(body) {
+  if (!body || typeof body !== 'object') return {error: 'Invalid config'};
+  const enabled = body.enabled === true;
+  const min = Number(body.min_confidence ?? 0.65);
+  if (!Number.isFinite(min) || min < 0.5 || min > 0.95) {
+    return {error: 'min_confidence must be between 0.5 and 0.95'};
+  }
+  const rulesIn = Array.isArray(body.rules) ? body.rules : [];
+  if (rulesIn.length > 30) return {error: 'Too many areas'};
+  const seen = new Set(), rules = [];
+  for (const rule of rulesIn) {
+    const area = cleanAreaName(rule?.area);
+    if (!area) continue;
+    if (seen.has(areaKey(area))) return {error: 'Duplicate area: ' + area};
+    seen.add(areaKey(area));
+    rules.push({area, keywords: cleanKeywords(rule.keywords),
+      enabled: rule.enabled !== false,
+      priority: Math.max(0, Math.min(100, Number(rule.priority) || 0))});
+  }
+  const agentsIn = Array.isArray(body.agents) ? body.agents : [];
+  if (agentsIn.length > 200) return {error: 'Too many agents'};
+  const agents = agentsIn.filter(a => a && typeof a.id === 'string').map(a => ({
+    id: a.id,
+    area: cleanAreaName(a.area ?? a.agent_area),
+    secondary_areas: cleanAreaList(a.secondary_areas ?? a.agent_secondary_areas)
+      .filter(name => areaKey(name) !== areaKey(a.area ?? a.agent_area))
+  }));
+  return {enabled, min_confidence: min, rules, agents};
+}
+
+export async function saveAgentAreaConfig(companyId, config, queryFn) {
+  await queryFn(
+    `INSERT INTO public.crm_agent_area_settings(company_id,enabled,min_confidence)
+     VALUES($1,$2,$3)
+     ON CONFLICT(company_id) DO UPDATE
+       SET enabled=EXCLUDED.enabled,min_confidence=EXCLUDED.min_confidence,
+           updated_at=now()`,
+    [companyId, config.enabled, config.min_confidence]);
+  const keys = config.rules.map(r => areaKey(r.area));
+  await queryFn(
+    `DELETE FROM public.crm_agent_area_rules
+      WHERE company_id=$1 AND NOT (area_key=ANY($2::text[]))`,
+    [companyId, keys.length ? keys : ['']]);
+  for (const rule of config.rules) {
+    await queryFn(
+      `INSERT INTO public.crm_agent_area_rules
+         (company_id,area_key,area_name,keywords,enabled,priority)
+       VALUES($1,$2,$3,$4,$5,$6)
+       ON CONFLICT(company_id,area_key) DO UPDATE
+         SET area_name=EXCLUDED.area_name,keywords=EXCLUDED.keywords,
+             enabled=EXCLUDED.enabled,priority=EXCLUDED.priority,
+             updated_at=now()`,
+      [companyId, areaKey(rule.area), rule.area, rule.keywords,
+       rule.enabled, rule.priority]);
+  }
+  for (const agent of config.agents) {
+    // Company + role filter: an admin can never stamp an area on another
+    // company's user, nor on an owner/manager through this endpoint.
+    await queryFn(
+      `UPDATE users SET agent_area=$3,agent_secondary_areas=$4
+        WHERE id=$1 AND company_id=$2 AND role='agent' AND is_active=true`,
+      [agent.id, companyId, agent.area, agent.secondary_areas]);
+  }
+  return readAgentAreaConfig(companyId, queryFn);
+}
+
+// Owner/manager configuration endpoints. Registered from server/index.js
+// with its auth/manager middleware so session rules stay in one place.
+export function registerAgentAreaRoutes(app, {auth, manager, query, asyncRoute}) {
+  app.get('/api/agent-areas', auth, manager, asyncRoute(async (req, res) => {
+    res.json(await readAgentAreaConfig(req.user.company_id, query));
+  }));
+  app.put('/api/agent-areas', auth, manager, asyncRoute(async (req, res) => {
+    const config = validateAgentAreaConfig(req.body);
+    if (config.error) return res.status(400).json({error: config.error});
+    try {
+      res.json(await saveAgentAreaConfig(req.user.company_id, config, query));
+    } catch (error) {
+      if (missingSchema(error)) {
+        return res.status(409).json({error:
+          'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',
+          code: 'AGENT_AREA_SQL_PENDING'});
+      }
+      throw error;
+    }
+  }));
+}
