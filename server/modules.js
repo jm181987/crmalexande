@@ -1,6 +1,7 @@
 import {Router} from 'express';
 import {query} from './db.js';
 import {ensureFollowupSchema,isMissingSchema,FOLLOWUP_SQL_HINT} from './followup-automation.js';
+import {automationEngineStatus} from './engine-status.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 // Automatizaciones (seguimiento por inactividad) must degrade, not 500,
 // when crm_automation_rules is missing: repair once, else [] / 503 + SQL.
@@ -21,7 +22,7 @@ export function registerModuleRoutes(app,auth){
  query('SELECT u.name,count(o.id)::int deals,coalesce(sum(o.value) FILTER (WHERE o.status=\'won\'),0)::float won FROM users u LEFT JOIN opportunities o ON o.owner_id=u.id AND o.company_id=$1 WHERE u.company_id=$1'+(req.user.role==='agent'?' AND u.id=$2':'')+' GROUP BY u.id,u.name ORDER BY won DESC',args)
  ]);res.json({contacts:contacts.rows,deals:deals.rows,tasks:tasks.rows,appointments:appointments.rows[0].n,stages:stages.rows,agents:agents.rows});
  }));
- r.get('/automation-rules',safe(async(req,res)=>{try{const x=await automationQuery(()=>query('SELECT * FROM crm_automation_rules WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]));res.json(x.rows)}catch(e){if(e?.status===503)return res.json([]);throw e}}));
+ r.get('/automation-rules',safe(async(req,res)=>{const engine=automationEngineStatus();try{const x=await automationQuery(()=>query('SELECT * FROM crm_automation_rules WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]));res.json({rules:x.rows,engine})}catch(e){if(e?.status===503)return res.json({rules:[],engine,schema_missing:true});throw e}}));
  r.post('/automation-rules',automationRoute(async(req,res)=>{
   const {name,trigger_event='manual',action_type='create_task',config={}}=req.body||{};
   if(!valid(name)||name.length>150||!['manual','contact_inactive','opportunity_status'].includes(trigger_event)||action_type!=='create_task'||!config||typeof config!=='object'||Array.isArray(config))return res.status(400).json({error:'Invalid rule'});
