@@ -141,7 +141,8 @@ const codedSendError = e => {
   // instead of treating it as a generic provider failure and retrying blind.
   if (e?.status === 429) return Object.assign(new Error('knjpro_rate_limited'),
     {status: 429, code: 'knjpro_rate_limited', retryAfter: e.retryAfter ?? null});
-  if (e?.status) return Object.assign(new Error('knjpro_http_' + e.status), {status: 502});
+  if (e?.status) return Object.assign(new Error('knjpro_http_' + e.status),
+    {status: 502, knjStatus: e.status});
   return e;
 };
 export const isKnjproRateLimited = e => e?.status === 429 || e?.code === 'knjpro_rate_limited';
@@ -763,22 +764,82 @@ export function registerKnjproWebhook(app) {
 
 // --- Conversation routes (provider='knjpro' only) ----------------------------
 
-const MEDIA_BY_MIME = {
+export const MEDIA_BY_MIME = {
   'application/pdf': 'document', 'image/jpeg': 'image', 'image/png': 'image',
-  'image/webp': 'image', 'audio/mpeg': 'audio', 'audio/ogg': 'audio',
-  'audio/mp4': 'audio', 'audio/webm': 'audio', 'video/mp4': 'video'
+  'image/webp': 'image', 'image/gif': 'image', 'audio/mpeg': 'audio', 'audio/ogg': 'audio',
+  'audio/mp4': 'audio', 'audio/webm': 'audio', 'audio/wav': 'audio',
+  'video/mp4': 'video', 'video/webm': 'video', 'video/quicktime': 'video',
+  'application/msword': 'document',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'document',
+  'application/vnd.ms-excel': 'document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'document',
+  'application/vnd.ms-powerpoint': 'document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'document',
+  'text/plain': 'document', 'text/csv': 'document', 'application/zip': 'document'
 };
-const mediaSignatureOk = (mime, bytes) => ({
+// Per-kind caps (CRM stores bytes in PostgreSQL): clear error, never a
+// silent truncation. Sticker/voice stay small like WhatsApp itself.
+export const KNJ_MEDIA_MAX_BYTES = {
+  image: 8 * 1024 * 1024, sticker: 1024 * 1024, audio: 16 * 1024 * 1024,
+  ptt: 16 * 1024 * 1024, video: 32 * 1024 * 1024, document: 32 * 1024 * 1024
+};
+const zipLike = bytes => bytes[0] === 80 && bytes[1] === 75; // PK (zip/office)
+const oleLike = bytes => bytes.subarray(0, 4).equals(Buffer.from([208, 207, 17, 224]));
+const textLike = bytes => !bytes.subarray(0, 4096).includes(0);
+export const mediaSignatureOk = (mime, bytes) => ({
   'application/pdf': bytes.subarray(0, 5).toString() === '%PDF-',
   'image/jpeg': bytes[0] === 255 && bytes[1] === 216,
   'image/png': bytes.subarray(0, 4).equals(Buffer.from([137, 80, 78, 71])),
   'image/webp': bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP',
+  'image/gif': bytes.toString('ascii', 0, 4) === 'GIF8',
   'audio/mpeg': bytes.subarray(0, 3).toString() === 'ID3' || bytes[0] === 255,
   'audio/ogg': bytes.subarray(0, 4).toString() === 'OggS',
   'audio/mp4': bytes.toString('ascii', 4, 8) === 'ftyp',
   'audio/webm': bytes.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163])),
-  'video/mp4': bytes.toString('ascii', 4, 8) === 'ftyp'
+  'audio/wav': bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE',
+  'video/mp4': bytes.toString('ascii', 4, 8) === 'ftyp',
+  'video/quicktime': bytes.toString('ascii', 4, 8) === 'ftyp',
+  'video/webm': bytes.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163])),
+  'application/zip': zipLike(bytes),
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': zipLike(bytes),
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': zipLike(bytes),
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': zipLike(bytes),
+  'application/msword': oleLike(bytes) || zipLike(bytes),
+  'application/vnd.ms-excel': oleLike(bytes) || zipLike(bytes),
+  'application/vnd.ms-powerpoint': oleLike(bytes) || zipLike(bytes),
+  'text/plain': textLike(bytes),
+  'text/csv': textLike(bytes)
 }[mime] === true);
+// Resolve a CRM message id to its KNJ message id for quote/reaction.
+// Scoped to the caller's company + this conversation (agent visibility is
+// already enforced by conversationForUser); a message from another tenant,
+// another chat, or another KNJ instance never resolves.
+export async function resolveKnjTargetMessage(req, conversationId, messageId, queryFn = query) {
+  if (!messageId) return {quoted: null};
+  if (typeof messageId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(messageId)) {
+    return {error: 'Mensaje a citar/reaccionar inválido'};
+  }
+  const r = await queryFn(
+    `SELECT m.id,m.body,m.direction,m.external_id,u.name AS sender_name
+     FROM messages m JOIN conversations c ON c.id=m.conversation_id
+     LEFT JOIN users u ON u.id=m.sender_id AND u.company_id=c.company_id
+     WHERE m.id=$1 AND m.conversation_id=$2 AND c.company_id=$3`,
+    [messageId, conversationId, req.user.company_id]);
+  const row = r.rows[0];
+  if (!row) return {error: 'El mensaje a citar/reaccionar no está en esta conversación'};
+  const match = /^knjpro:\d+:(.+)$/.exec(String(row.external_id || ''));
+  if (!match) return {error: 'Ese mensaje todavía no tiene ID de WhatsApp (KNJ): no se puede citar ni reaccionar'};
+  const preview = String(row.body || '')
+    .replace(/^\[CRM_(QUOTED|REACTION|LOCATION|CONTACT):[^\]]*\]\n?/gm, '')
+    .replace(/\[CRM_MEDIA:(\w+):[^\]]+\]/, '[$1]')
+    .replace(/\s+/g, ' ').trim().slice(0, 240) || 'Mensaje';
+  return {quoted: {knj_id: match[1], preview,
+    author: row.sender_name || (row.direction === 'inbound' ? '' : '')}};
+}
+export const quotedMarkerLine = quoted => quoted
+  ? '[CRM_QUOTED:' + [quoted.knj_id, quoted.author || '', quoted.preview]
+      .map(v => encodeURIComponent(String(v ?? ''))).join(':') + ']\n' : '';
 
 export function registerKnjproSend(app, auth) {
   const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -806,7 +867,15 @@ export function registerKnjproSend(app, auth) {
       [req.user.company_id, contactId]);
     return consent.rows[0]?.opted_in === false;
   }
-  const sendError = (res, e) => {
+  const sendError = (res, e, feature = null) => {
+    // New parity features degrade with a clear message while the KNJ side
+    // is not deployed yet (400/404/422/501 from KNJ), never a bare 502 and
+    // never a fake success. The composer keeps the draft/quote on error.
+    if (feature && [400, 404, 422, 501].includes(e?.knjStatus)) {
+      return res.status(501).json({code: 'knjpro_feature_unsupported',
+        error: 'KNJ BOT CLOUD todavía no soporta ' + feature +
+          ' en producción. No se envió nada; probá sin esa función o reintentá cuando KNJ se actualice.'});
+    }
     if (e?.status === 429 || e?.code === 'knjpro_rate_limited') {
       if (e.retryAfter) res.setHeader('Retry-After', String(Math.ceil(e.retryAfter)));
       return res.status(429).json({error: 'Demasiadas solicitudes seguidas a KNJ. Esperá unos segundos y reintentá.',
@@ -827,18 +896,25 @@ export function registerKnjproSend(app, auth) {
     const number = normalizeKnjproPhone(c.phone);
     if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
     if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+    const {quoted, error: quoteError} = await resolveKnjTargetMessage(
+      req, req.params.id, req.body?.quoted_message_id || null);
+    if (quoteError) return res.status(400).json({error: quoteError});
     // Human takeover reply: short signature with the agent's real name.
     const signed = signHumanMessage(body, req.user.name);
     let external;
     // pause_ai:true pauses the AI atomically with the human send in KNJ:
     // no window for a double AI+human reply.
-    try { external = await sendKnjproText(req.user.company_id, number, signed, {pauseAi: true}); }
-    catch (e) { return sendError(res, e); }
+    try {
+      external = await sendKnjproMessage(req.user.company_id,
+        {to: number, type: 'text', text: signed, pause_ai: true,
+         ...(quoted ? {quoted_message_id: quoted.knj_id} : {})});
+    } catch (e) { return sendError(res, e, quoted ? 'responder citando' : null); }
     const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
     const {markHumanReply} = await import('./human-takeover.js');
     await markHumanReply({companyId: req.user.company_id, conversationId: req.params.id, userId: req.user.id}, query);
     const saved = await insertKnjproOutboundMessage(
-      {conversationId: req.params.id, senderId: req.user.id, body: signed, externalId: external, origin: 'human'});
+      {conversationId: req.params.id, senderId: req.user.id,
+       body: quotedMarkerLine(quoted) + signed, externalId: external, origin: 'human'});
     await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
     res.status(201).json({...saved, ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
   }));
@@ -861,12 +937,32 @@ export function registerKnjproSend(app, auth) {
     if (!MEDIA_BY_MIME[m.mime] || !bytes.length || !mediaSignatureOk(m.mime, bytes)) {
       return res.status(400).json({error: 'Archivo vacío o inválido'});
     }
+    // kind: sticker (webp) / ptt (voice note) ride the same upload; the
+    // default kind comes from the mime. Anything else is rejected clearly.
+    const requestedKind = req.body?.kind || (req.body?.ptt === true ? 'ptt' : null);
+    let kind = MEDIA_BY_MIME[m.mime];
+    if (requestedKind === 'sticker') {
+      if (m.mime !== 'image/webp') return res.status(400).json({error: 'El sticker debe ser una imagen WebP'});
+      kind = 'sticker';
+    } else if (requestedKind === 'ptt') {
+      if (kind !== 'audio') return res.status(400).json({error: 'La nota de voz debe ser un audio'});
+      kind = 'ptt';
+    } else if (requestedKind) {
+      return res.status(400).json({error: 'Tipo de adjunto no admitido'});
+    }
+    if (bytes.length > KNJ_MEDIA_MAX_BYTES[kind]) {
+      return res.status(413).json({error: 'El archivo supera el máximo de ' +
+        Math.round(KNJ_MEDIA_MAX_BYTES[kind] / 1048576) + ' MB para ' + kind});
+    }
+    const {quoted, error: quoteError} = await resolveKnjTargetMessage(
+      req, req.params.id, req.body?.quoted_message_id || null);
+    if (quoteError) return res.status(400).json({error: quoteError});
     const origin = String(process.env.PUBLIC_APP_URL ||
       (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : '')).replace(/\/$/, '');
     if (!origin.startsWith('https://')) return res.status(503).json({error: 'PUBLIC_APP_URL HTTPS requerido para enviar multimedia por KNJ'});
-    const caption = String(req.body?.caption || '').slice(0, 1000);
-    const mediaBody = (caption ? caption + '\n' : '') +
-      '[CRM_MEDIA:' + MEDIA_BY_MIME[m.mime] + ':/api/conversations/' + req.params.id + '/media/' + m.id + ':' + m.filename + ']';
+    const caption = kind === 'sticker' || kind === 'ptt' ? '' : String(req.body?.caption || '').slice(0, 1000);
+    const mediaBody = quotedMarkerLine(quoted) + (caption ? caption + '\n' : '') +
+      '[CRM_MEDIA:' + kind + ':/api/conversations/' + req.params.id + '/media/' + m.id + ':' + m.filename + ']';
     const pending = await insertKnjproOutboundMessage(
       {conversationId: req.params.id, senderId: req.user.id,
        body: '⏳ Envío pendiente de confirmación\n' + mediaBody, origin: 'human'});
@@ -875,19 +971,85 @@ export function registerKnjproSend(app, auth) {
     let external;
     try {
       external = await sendKnjproMedia(req.user.company_id, number, {
-        type: MEDIA_BY_MIME[m.mime],
+        type: kind,
         media_url: origin + signedMediaPath('chat', m.id),
-        caption: caption || undefined, filename: m.filename, mimetype: m.mime
+        caption: caption || undefined, filename: m.filename, mimetype: m.mime,
+        ...(quoted ? {quoted_message_id: quoted.knj_id} : {})
       }, {pauseAi: true});
     } catch (e) {
       await query('UPDATE messages SET body=$2 WHERE id=$1',
         [pending.id, '❌ KNJ rechazó el archivo\n' + mediaBody]);
-      return sendError(res, e);
+      return sendError(res, e,
+        kind === 'sticker' ? 'stickers' : kind === 'ptt' ? 'notas de voz (ptt)'
+        : quoted ? 'responder citando' : null);
     }
     const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
     const updated = await query('UPDATE messages SET body=$2,external_id=$3 WHERE id=$1 RETURNING *',
       [pending.id, mediaBody, external]);
     res.status(201).json({...updated.rows[0], ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
+  }));
+
+
+  // Reaction / location / contact card (KNJ only). Reaction does not pause
+  // the AI nor count as a human reply; location/contact are human messages
+  // (pause_ai + takeover, same as text/media).
+  app.post('/api/conversations/:id/knjpro-action', auth, wrap(async (req, res) => {
+    if (!await requireKnjproProvider(req, res)) return;
+    const kind = req.body?.kind;
+    if (!['reaction', 'location', 'contact'].includes(kind)) {
+      return res.status(400).json({error: 'Acción no admitida'});
+    }
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const number = normalizeKnjproPhone(c.phone);
+    if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
+    if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+    const enc = v => encodeURIComponent(String(v ?? ''));
+    let message, storedBody, feature;
+    if (kind === 'reaction') {
+      const emoji = req.body?.reaction;
+      if (typeof emoji !== 'string' || emoji.length > 32) {
+        return res.status(400).json({error: 'Reacción inválida'});
+      }
+      const {quoted: target, error: targetError} = await resolveKnjTargetMessage(
+        req, req.params.id, req.body?.target_message_id || null);
+      if (targetError || !target) return res.status(400).json({error: targetError || 'Falta el mensaje a reaccionar'});
+      message = {to: number, type: 'reaction', reaction: emoji, target_message_id: target.knj_id};
+      storedBody = '[CRM_REACTION:' + enc(emoji) + ':' + enc(target.knj_id) + ']';
+      feature = 'reacciones';
+    } else if (kind === 'location') {
+      const latitude = Number(req.body?.latitude), longitude = Number(req.body?.longitude);
+      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+          !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+        return res.status(400).json({error: 'Ubicación inválida: revisá latitud y longitud'});
+      }
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const address = String(req.body?.address || '').trim().slice(0, 200);
+      message = {to: number, type: 'location', pause_ai: true,
+        location: {latitude, longitude, ...(name ? {name} : {}), ...(address ? {address} : {})}};
+      storedBody = '[CRM_LOCATION:' + [latitude, longitude, name, address].map(enc).join(':') + ']';
+      feature = 'ubicaciones';
+    } else {
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const phone = normalizeKnjproPhone(req.body?.phone);
+      if (!name || !phone) return res.status(400).json({error: 'Contacto inválido: nombre y teléfono WhatsApp válidos requeridos'});
+      message = {to: number, type: 'contact', pause_ai: true, contact: {name, phone}};
+      storedBody = '[CRM_CONTACT:' + enc(name) + ':' + enc(phone) + ']';
+      feature = 'tarjetas de contacto';
+    }
+    let external;
+    try { external = await sendKnjproMessage(req.user.company_id, message); }
+    catch (e) { return sendError(res, e, feature); }
+    const saved = await insertKnjproOutboundMessage(
+      {conversationId: req.params.id, senderId: req.user.id, body: storedBody,
+       externalId: external, origin: 'human'});
+    await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
+    if (kind !== 'reaction') {
+      await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
+      const {markHumanReply} = await import('./human-takeover.js');
+      await markHumanReply({companyId: req.user.company_id, conversationId: req.params.id, userId: req.user.id}, query);
+    }
+    res.status(201).json(saved);
   }));
 
   // Per-conversation AI pause toggle (human takeover). Agents may toggle

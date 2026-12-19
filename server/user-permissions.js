@@ -134,7 +134,7 @@ export function actionForRequest(method, path) {
   if (method === 'PATCH' || method === 'PUT') return 'edit';
   if (method === 'DELETE') return 'delete';
   if (method !== 'POST') return null;
-  if (/^\/api\/conversations\/[^/]+\/(read|messages|knjpro-send|knjpro-sync|builderbot-send|evolution-send|evolution-media|whatsapp-send|inventory-send|media-start|takeover|release-ai)$/.test(p) ||
+  if (/^\/api\/conversations\/[^/]+\/(read|messages|knjpro-send|knjpro-action|knjpro-sync|builderbot-send|evolution-send|evolution-media|whatsapp-send|inventory-send|media-start|takeover|release-ai)$/.test(p) ||
       /^\/api\/conversations\/[^/]+\/(knjpro-media-finish|media-chunk|media-finish)\//.test(p) ||
       p === '/api/ai/draft' ||
       /^\/api\/campaigns\/[^/]+\/(pause|prepare|prepare-email)$/.test(p) ||

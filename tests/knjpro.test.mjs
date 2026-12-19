@@ -75,7 +75,8 @@ test('sendMessage validates media and rejects invalid input without network', as
  assert.throws(() => validateMessage({to: '59894920949', type: 'text', text: '  '}));
  assert.throws(() => validateMessage({to: '59894920949', type: 'image', media_url: 'http://example.com/a.png'}));
  assert.equal(validateMessage({to: '59894920949', type: 'video', media_url: 'https://example.com/a.mp4'}).type, 'video');
- assert.throws(() => validateMessage({to: '59894920949', type: 'sticker', media_url: 'https://example.com/a.webp'}));
+ assert.equal(validateMessage({to: '59894920949', type: 'sticker', media_url: 'https://example.com/a.webp'}).type, 'sticker');
+ assert.throws(() => validateMessage({to: '59894920949', type: 'poll', text: 'x'}));
 });
 test('message and conversation reads use documented endpoints', async () => {
  const urls = [];

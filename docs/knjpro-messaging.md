@@ -137,6 +137,29 @@ El CRM está alineado a este contrato exacto:
 5. **Multimedia**: envío por API con `type` `text|image|document|audio|video`
    y `media_url` HTTPS; recepción con `media` (url/tipo/nombre) en el
    webhook/historial, mostrada inline en el hilo.
+6. **Paridad Conversaciones** (solo provider `knjpro`; BuilderBot/Evolution/
+   Meta intactos, botones ocultos): el CRM consume en
+   `POST .../instances/{id}/messages` además:
+   - `quoted_message_id` (id KNJ/WhatsApp del mensaje citado) en texto y
+     multimedia;
+   - `type:"reaction"` con `{reaction:"❤️", target_message_id}` (`reaction:""`
+     quita la reacción; no pausa la IA);
+   - `type:"location"` con `{location:{latitude,longitude,name?,address?}}`;
+   - `type:"contact"` con `{contact:{name,phone}}`;
+   - `type:"sticker"` y `type:"ptt"` (nota de voz) con `media_url` HTTPS
+     como el resto de multimedia.
+   Ubicación/contacto/sticker/ptt/cita pausan la IA como todo envío humano
+   (`pause_ai:true`). Si KNJ responde 400/404/422/501 a una de estas
+   funciones (aún no desplegada), el CRM devuelve 501 con error claro y no
+   guarda un éxito falso; el borrador/cita quedan en el compositor.
+   Recepción: webhook/historial con `type` `sticker|ptt|location|contact|
+   reaction`, `quoted_message{id,body,sender_name}`, `reaction{text,
+   target_message_id}`, `location{latitude,longitude,name,address}` o
+   tarjeta/vCard se normaliza a marcadores `[CRM_MEDIA:sticker|ptt:…]`,
+   `[CRM_QUOTED:…]`, `[CRM_LOCATION:…]`, `[CRM_CONTACT:…]`,
+   `[CRM_REACTION:…]` en `messages.body` (sin migración) y se muestra como
+   tarjeta/chip en el hilo. Límites de adjunto: imagen 8 MB, sticker WebP
+   1 MB, audio/ptt 16 MB, video/documento 32 MB.
 
 ## Clave global vs clave de empresa
 
