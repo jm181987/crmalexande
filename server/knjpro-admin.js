@@ -1,5 +1,5 @@
 import {query} from './db.js';
-import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState} from './knjpro.js';
+import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions} from './knjpro.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
   encryptKnjproValue as encryptToken, syncKnjproHistory
@@ -122,6 +122,26 @@ export function registerKnjproAdmin(app, auth) {
     const instances = filterKnjproInstances(rows, {companyId, botId});
     res.json({data: instances, current_instance_id: cfg.instance_id || null,
       matches_current: instances.some(i => i.id === String(cfg.instance_id || ''))});
+  });
+
+  // Selectors for empresa/bot/instancia: what the saved token can see, so
+  // the owner picks instead of hand-typing IDs. Cached per CRM company for
+  // 60 s (the panel loads it once on open; Actualizar passes refresh=1), so
+  // opening Configuración never becomes a request burst against KNJ.
+  const optionsCache = new Map();
+  route('get', '/options', async (req, res) => {
+    const cfg = await knjproCompanyConfig(req.user.company_id);
+    if (!cfg?.token) return res.status(503).json({error: 'KNJ sin configurar: guardá primero el token para ver las opciones', code: 'knjpro_not_configured'});
+    const key = String(req.user.company_id);
+    const hit = optionsCache.get(key);
+    if (hit && req.query?.refresh !== '1' && Date.now() - hit.at < 60000 && hit.token === cfg.token) {
+      return res.json({...hit.data, cached: true});
+    }
+    const data = await fetchKnjproOptions(createKnjproClient({token: cfg.token}));
+    const payload = {...data, current: {knj_company_id: cfg.knj_company_id || null,
+      bot_id: cfg.bot_id || null, instance_id: cfg.instance_id || null}};
+    optionsCache.set(key, {at: Date.now(), token: cfg.token, data: payload});
+    res.json({...payload, cached: false});
   });
   route('get', '/status', async (req, res) => { const c = await configured(req, res); if (c) { const remote = await c.client.instance(c.instance_id); res.json({data: knjproInstanceState(remote)}); } });
   route('get', '/qr', async (req, res) => { const c = await configured(req, res); if (c) res.type('png').send(Buffer.from(await c.client.qr(c.instance_id, 'png'))); });
