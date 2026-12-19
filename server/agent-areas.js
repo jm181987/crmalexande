@@ -131,6 +131,35 @@ export const canonicalActiveArea = (value, rules = []) => {
   return activeAreaNames(rules).find(n => areaKey(n) === areaKey(name)) || null;
 };
 
+// Valid areas = active rules the user created in Configurar áreas PLUS
+// areas loaded on active agents (Usuarios -> área del agente, how Barão
+// areas were created: «áreas creadas con el rango agentes»). An area
+// only on an agent has no rule row, so rules-only validation silently
+// made it invalid and nothing assigned. An explicitly inactive rule
+// still wins: deactivating an area removes it even if an agent keeps it.
+export function mergeAreaRules(rules = [], agents = []) {
+  const inactive = new Set((rules || [])
+    .filter(r => r && r.enabled === false)
+    .map(r => areaKey(r.area ?? r.area_name)));
+  const out = activeAreaRules(rules).map(r => ({...r,
+    area: cleanAreaName(r.area ?? r.area_name)}));
+  const seen = new Set(out.map(r => areaKey(r.area)));
+  for (const agent of agents || []) {
+    if (!agent || agent.is_active === false) continue;
+    if (agent.role && agent.role !== 'agent') continue;
+    const names = [agent.agent_area ?? agent.area,
+      ...cleanAreaList(agent.agent_secondary_areas ?? agent.secondary_areas)];
+    for (const name of names) {
+      const area = cleanAreaName(name);
+      if (!area || seen.has(areaKey(area)) || inactive.has(areaKey(area))) continue;
+      seen.add(areaKey(area));
+      out.push({area, keywords: [area], enabled: true, priority: 10,
+        from_agent: true});
+    }
+  }
+  return out;
+}
+
 export const rejectedAreaReason = area =>
   'área no registrada/inactiva: ' + cleanAreaName(area);
 
@@ -201,9 +230,16 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     if (!area) continue;
     const matched = [];
     let score = 0;
+    // The area name itself always counts: a customer asking for «bazar»
+    // must route to the Bazar area even when its rule has no keywords
+    // loaded (the usual case for user-created areas).
+    const areaNeedle = normalizeAreaText(area);
+    if (areaNeedle && haystack.includes(' ' + areaNeedle + ' ')) {
+      matched.push(area); score += 2;
+    }
     for (const keyword of cleanKeywords(rule.keywords)) {
       const needle = normalizeAreaText(keyword);
-      if (!needle) continue;
+      if (!needle || needle === areaNeedle) continue;
       if (haystack.includes(' ' + needle + ' ') ||
           (needle.length >= 5 && haystack.includes(needle))) {
         matched.push(keyword);
@@ -435,12 +471,18 @@ export async function maybeSendDerivationNotice(
     // in this company (stale assignment from before the rule, or an
     // area deactivated/deleted after assignment).
     try {
-      const valid = await queryFn(
-        `SELECT area_name FROM public.crm_agent_area_rules
-          WHERE company_id=$1 AND enabled=true`, [companyId]);
+      const [valid, agentAreas] = await Promise.all([
+        queryFn(`SELECT area_name,enabled FROM public.crm_agent_area_rules
+          WHERE company_id=$1`, [companyId]),
+        queryFn(`SELECT agent_area,agent_secondary_areas FROM users
+          WHERE company_id=$1 AND role='agent' AND is_active=true`,
+          [companyId]).catch(() => ({rows: []}))]);
+      const validNames = mergeAreaRules(
+        valid.rows.map(r => ({area: r.area_name, enabled: r.enabled})),
+        agentAreas.rows);
       const areaToCheck = row.assignment_area || routing?.area || null;
-      if (areaToCheck && !valid.rows.some(r =>
-          areaKey(r.area_name) === areaKey(areaToCheck))) {
+      if (areaToCheck && !validNames.some(r =>
+          areaKey(r.area) === areaKey(areaToCheck))) {
         return {sent: false, reason: 'area_not_registered',
           rejected_area: areaToCheck,
           rejected_reason: rejectedAreaReason(areaToCheck)};
@@ -542,7 +584,7 @@ async function loadAreaRouting(companyId, queryFn) {
     // Valid routing targets: only active areas created by the user in
     // this company. Inactive rows stay visible in allRules so a bot
     // attempt against them is rejected, never reactivated/created.
-    rules: activeAreaRules(rules.rows), allRules: rules.rows,
+    rules: mergeAreaRules(rules.rows, agents.rows), allRules: rules.rows,
     agents: agents.rows};
 }
 
@@ -1049,15 +1091,16 @@ export async function readRoutingDirectory(companyId, queryFn) {
     const [rules, agents] = await Promise.all([
       queryFn(`SELECT area_name AS area,keywords,enabled,priority
                  FROM public.crm_agent_area_rules
-                WHERE company_id=$1 AND enabled=true
+                WHERE company_id=$1
                 ORDER BY priority DESC,area_name`, [companyId]),
       queryFn(`SELECT id,name,role,is_active,agent_area,agent_secondary_areas
                  FROM users
                 WHERE company_id=$1 AND role='agent' AND is_active=true
                 ORDER BY name`, [companyId])
     ]);
-    return {routing_areas: activeAreaNames(rules.rows),
-      routing_agents: buildRoutingAgents(rules.rows, agents.rows)};
+    const merged = mergeAreaRules(rules.rows, agents.rows);
+    return {routing_areas: activeAreaNames(merged),
+      routing_agents: buildRoutingAgents(merged, agents.rows)};
   } catch (error) {
     if (missingSchema(error)) return {routing_areas: [], routing_agents: []};
     throw error;
