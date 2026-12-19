@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PERMISSION_MODULES, defaultPermissionsForRole, resolvePermissions,
+  permissionAllows, seedDefaultPermissions
+} from '../server/user-permissions.js';
+import {registerAgentAreaRoutes} from '../server/agent-areas.js';
+import {canSeeConversation} from '../server/conversation-queries.js';
+
+// Barão bug: agent with area created, no permission rows -> was locked out.
+test('agent without configured rows gets role defaults and can work chats', () => {
+  const {permissions, configured} = resolvePermissions('agent', []);
+  assert.equal(configured, false);
+  assert.equal(permissionAllows(permissions, 'conversations', 'view'), true);
+  assert.equal(permissionAllows(permissions, 'conversations', 'edit'), true);
+  assert.equal(permissionAllows(permissions, 'dashboard', 'view'), true);
+  assert.equal(permissionAllows(permissions, 'settings', 'view'), false);
+  assert.equal(permissionAllows(permissions, 'campaigns', 'view'), false);
+  assert.equal(permissionAllows(permissions, 'conversations', 'delete'), false);
+});
+
+test('agent without area also enters with defaults (queue rules unchanged)', () => {
+  const {permissions} = resolvePermissions('agent', undefined);
+  assert.equal(permissionAllows(permissions, 'conversations', 'view'), true);
+});
+
+test('configured rows win exactly: explicit restriction is never overridden', () => {
+  const rows = PERMISSION_MODULES.map(module_key => ({
+    module_key, can_view: module_key !== 'conversations',
+    can_create: false, can_edit: false, can_delete: false}));
+  const {permissions, configured} = resolvePermissions('agent', rows);
+  assert.equal(configured, true);
+  assert.equal(permissionAllows(permissions, 'conversations', 'view'), false);
+});
+
+test('manager and owner defaults', () => {
+  assert.equal(permissionAllows(
+    defaultPermissionsForRole('manager'), 'conversations', 'edit'), true);
+  assert.equal(permissionAllows(
+    defaultPermissionsForRole('owner'), 'settings', 'delete'), true);
+  assert.equal(permissionAllows(
+    defaultPermissionsForRole('unknown'), 'conversations', 'view'), false);
+});
+
+test('seedDefaultPermissions writes full matrix for agent, skips owner', async () => {
+  const calls = [];
+  const query = async (sql, params) => { calls.push(params); return {rowCount: 1}; };
+  assert.equal(await seedDefaultPermissions(query, 'barao', 'a1', 'agent'), true);
+  assert.equal(calls.length, PERMISSION_MODULES.length);
+  const conv = calls.find(p => p[2] === 'conversations');
+  assert.deepEqual(conv.slice(0, 2), ['barao', 'a1']);
+  assert.deepEqual(conv.slice(3), [true, true, true, false]);
+  calls.length = 0;
+  assert.equal(await seedDefaultPermissions(query, 'barao', 'o1', 'owner'), false);
+  assert.equal(calls.length, 0);
+});
+
+// Agent-areas read: agent sees own company areas + only himself; PUT stays
+// owner/manager; another company never leaks.
+function fakeApp() {
+  const routes = {};
+  const app = {
+    get: (path, ...handlers) => { routes['get ' + path] = handlers; },
+    put: (path, ...handlers) => { routes['put ' + path] = handlers; }
+  };
+  return {app, routes};
+}
+const passthrough = (req, res, next) => next();
+const managerOnly = (req, res, next) =>
+  ['owner', 'manager'].includes(req.user.role)
+    ? next() : res.status(403).json({error: 'Forbidden'});
+
+async function callRoute(handlers, user) {
+  const req = {user, body: {}};
+  const res = {statusCode: 200, body: null,
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.body = b; return this; }};
+  let i = 0;
+  const next = async () => { const h = handlers[i++]; if (h) await h(req, res, next); };
+  await next();
+  return res;
+}
+
+test('agent reads his Barão areas read-only, filtered to himself', async () => {
+  const {app, routes} = fakeApp();
+  const query = async (sql, params = []) => {
+    const s = String(sql);
+    if (s.includes('crm_agent_area_settings')) {
+      return {rowCount: 1, rows: [{enabled: true, min_confidence: 0.65}]};
+    }
+    if (s.includes('crm_agent_area_rules')) {
+      const rules = params[0] === 'barao'
+        ? [{area: 'Bazar', keywords: ['bazar'], enabled: true, priority: 1}]
+        : [{area: 'Ventas', keywords: [], enabled: true, priority: 1}];
+      return {rowCount: rules.length, rows: rules};
+    }
+    if (s.includes('FROM users')) {
+      const users = [
+        {id: 'a-barao', company_id: 'barao', name: 'Agente Barão',
+         role: 'agent', agent_area: 'Bazar', agent_secondary_areas: []},
+        {id: 'a-zarko', company_id: 'zarko', name: 'Agente Zarko',
+         role: 'agent', agent_area: 'Ventas', agent_secondary_areas: []}
+      ].filter(u => u.company_id === params[0]);
+      return {rowCount: users.length, rows: users};
+    }
+    return {rowCount: 0, rows: []};
+  };
+  registerAgentAreaRoutes(app, {auth: passthrough, manager: managerOnly,
+    query, asyncRoute: fn => fn});
+
+  const agent = {id: 'a-barao', company_id: 'barao', role: 'agent'};
+  const res = await callRoute(routes['get /api/agent-areas'], agent);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.read_only, true);
+  assert.deepEqual(res.body.rules.map(r => r.area), ['Bazar']);
+  assert.deepEqual(res.body.agents.map(a => a.id), ['a-barao']);
+  assert.equal(res.body.agents[0].agent_area, 'Bazar');
+
+  const put = await callRoute(routes['put /api/agent-areas'], agent);
+  assert.equal(put.statusCode, 403);
+
+  const owner = {id: 'o-barao', company_id: 'barao', role: 'owner'};
+  const ownerRes = await callRoute(routes['get /api/agent-areas'], owner);
+  assert.equal(ownerRes.statusCode, 200);
+  assert.equal(ownerRes.body.read_only, false);
+});
+
+// Visibility: assigned agent sees his chat; other agent / other company no;
+// owner and global admin in support (role owner on active company) see all.
+test('conversation visibility by assignee and company', () => {
+  const chat = {company_id: 'barao', assignee_id: 'a-barao'};
+  assert.equal(canSeeConversation(
+    {id: 'a-barao', company_id: 'barao', role: 'agent'}, chat), true);
+  assert.equal(canSeeConversation(
+    {id: 'a-otro', company_id: 'barao', role: 'agent'}, chat), false);
+  assert.equal(canSeeConversation(
+    {id: 'a-barao', company_id: 'zarko', role: 'agent'}, chat), false);
+  assert.equal(canSeeConversation(
+    {id: 'o-barao', company_id: 'barao', role: 'owner'}, chat), true);
+  assert.equal(canSeeConversation(
+    {id: 'admin', company_id: 'barao', role: 'owner', support_mode: true},
+    chat), true);
+});

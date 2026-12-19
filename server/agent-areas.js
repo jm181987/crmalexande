@@ -694,11 +694,20 @@ export async function saveAgentAreaConfig(companyId, config, queryFn) {
   return {...saved, routing, ...(routingError ? {routing_error: routingError} : {})};
 }
 
-// Owner/manager configuration endpoints. Registered from server/index.js
-// with its auth/manager middleware so session rules stay in one place.
+// Configuration endpoints. Registered from server/index.js with its
+// auth/manager middleware so session rules stay in one place.
+// Read: any member of the company — an agent sees the areas and his own
+// assignment (read-only, agents list filtered to himself) instead of
+// «Forbidden». Write stays owner/manager. Everything is scoped to
+// req.user.company_id, so a Barão agent never sees Zarko areas.
 export function registerAgentAreaRoutes(app, {auth, manager, query, asyncRoute}) {
-  app.get('/api/agent-areas', auth, manager, asyncRoute(async (req, res) => {
-    res.json(await readAgentAreaConfig(req.user.company_id, query));
+  app.get('/api/agent-areas', auth, asyncRoute(async (req, res) => {
+    const config = await readAgentAreaConfig(req.user.company_id, query);
+    if (req.user.role === 'agent') {
+      return res.json({...config, read_only: true,
+        agents: (config.agents || []).filter(a => String(a.id) === String(req.user.id))});
+    }
+    res.json({...config, read_only: false});
   }));
   app.put('/api/agent-areas', auth, manager, asyncRoute(async (req, res) => {
     const config = validateAgentAreaConfig(req.body);
