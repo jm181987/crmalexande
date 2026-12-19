@@ -60,9 +60,23 @@ ven sus conversaciones asignadas, como hasta ahora).
   entrante y el contexto reciente. Reimportar no cambia el responsable
   si el área sigue siendo la misma.
 - **Reclasificación**: si un mensaje nuevo aclara otra área con confianza
-  suficiente, la conversación pasa al agente de esa área. Un mensaje
-  vago («gracias») no mueve el responsable. La asignación manual nunca
-  se pisa.
+  suficiente, la conversación pasa al agente de esa área, aunque ya
+  tenga responsable. Un producto específico gana sobre Ventas genérico
+  («quiero comprar una tv» → Electrónicos ≥65%, no ~54% por ambigüedad
+  con «comprar»), y las áreas cargadas solo en agentes rutean por sus
+  productos derivados (Electrónicos: tv/televisor; Bazar: olla/vasos),
+  no solo por el nombre. El último mensaje con tema nuevo manda: no se
+  arrastra el área anterior reclasificando los últimos 5 entrantes. Un
+  mensaje vago («gracias») o genérico («¿precio?») no mueve el
+  responsable. Los webhooks duplicados re-rutean igual en KNJ,
+  BuilderBot y Evolution.
+- **Pedido explícito del cliente** (es/pt): «transferime a Bazar»,
+  «me transfiram para o bazar» asigna esa área si está creada y activa
+  en la empresa. «Quiero hablar con una persona» (o señal
+  `routing.human` del bot) asigna un humano —el responsable actual o el
+  disponible— y pausa la IA/atención humana. Una señal del bot <65% no
+  pisa palabras clave confiables. «Te derivo con Ana, de Bazar» se lee
+  como Bazar (área registrada), no como área inválida «Ana».
 
 ## Si no sabe
 
@@ -76,9 +90,12 @@ ven sus conversaciones asignadas, como hasta ahora).
 - Si la asignación automática está desactivada, el cálculo igual queda
   registrado con área, confianza y motivo «asignación automática
   desactivada»; no se pierde en silencio.
-- **La asignación manual siempre manda**: si un manager asigna a mano,
-  el routing automático no vuelve a tocar esa conversación. Desasignar a
-  mano la devuelve a la cola general y el bot puede volver a clasificarla.
+- **La asignación manual frena solo el ruteo débil/genérico**: un
+  pedido explícito del cliente o un producto claro de otra área activa
+  reasigna aunque haya responsable manual (motivo visible en la
+  conversación); un ruteo débil/genérico no la pisa y el motivo queda
+  registrado («Asignación manual se mantiene: …»). Desasignar a mano la
+  devuelve a la cola general y el bot puede volver a clasificarla.
 
 ## Visibilidad
 
@@ -97,4 +114,12 @@ empresa; un admin no puede cargar áreas a usuarios de otra empresa ni a
 owners/managers por este endpoint. No agrega polling nuevo: el badge viaja
 en la lista incremental existente de Conversaciones.
 
-- Si la señal confiada nombra un sector que la empresa aún no tiene (ej. TV → Electrónicos), el área se crea automáticamente como seleccionable y se asigna su responsable; sin agente en el área queda en cola del área/general. El bot confirma la derivación y nunca niega la transferencia automática.
+- Si la señal/pedido nombra un sector que la empresa no tiene creado y
+  activo (ej. «cosméticos» en Barão), el área **no** se crea, no se
+  nombra al cliente ni se asigna: queda en cola general con el motivo
+  visible «área no registrada/inactiva: cosméticos». Las áreas válidas
+  son las reglas activas más las cargadas en agentes activos de esa
+  empresa; una regla inactiva excluye el área aunque un agente la tenga
+  cargada. Al reasignar, el nuevo responsable recibe el modal de
+  asignación y el bot lo nombra con su área («Te derivo con Ana, de
+  Bazar…»); solo el asignado (y owner/admin) ve el chat.

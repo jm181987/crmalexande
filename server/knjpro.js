@@ -548,8 +548,16 @@ export function normalizeKnjproWebhook(payload) {
         m.intent, payload.area, payload.department, payload.intent);
       const confidence = Number(r.confidence ?? m.routing_confidence ??
         m.intent_confidence ?? payload.routing_confidence);
-      return area ? {area: area.slice(0, 60),
-        confidence: Number.isFinite(confidence) ? confidence : null} : null;
+      const human = r.human === true || r.human_requested === true ||
+        r.needs_human === true || m.human_requested === true ||
+        payload.human_requested === true ||
+        ['humano', 'humana', 'human', 'persona', 'atendente']
+          .includes(String(area || '').trim().toLowerCase());
+      if (!area && !human) return null;
+      return {area: human && !r.area && !r.department ? null
+          : area ? area.slice(0, 60) : null,
+        confidence: Number.isFinite(confidence) ? confidence : null,
+        ...(human ? {human: true} : {})};
     })(),
     status: typeof (m.status ?? payload.status) === 'string' ? String(m.status ?? payload.status).slice(0, 40) : null,
     created_at: parseKnjproTimestamp(m.created_at, m.timestamp, m.ts, payload.created_at, payload.timestamp)
