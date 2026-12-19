@@ -1,5 +1,5 @@
 import {query} from './db.js';
-import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig} from './knjpro.js';
+import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances} from './knjpro.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
   encryptKnjproValue as encryptToken
@@ -85,6 +85,26 @@ export function registerKnjproAdmin(app, auth) {
       [req.user.company_id, v.knj_company_id, v.bot_id, v.instance_id, encrypted, v.enabled, webhookUrl, webhookSecret]);
     res.json({saved: true, server_enabled: knjproServerEnabled(), enabled: v.enabled, configured: !!encrypted, webhook_configured: !!webhookSecret});
   }, ownerGuard);
+  // Discover the real instance ID with the saved token: the KNJ UI does not
+  // expose it, and hand-typing it (e.g. the company ID) breaks status/webhook.
+  route('get', '/instances', async (req, res) => {
+    const cfg = await knjproCompanyConfig(req.user.company_id);
+    if (!cfg?.token) return res.status(503).json({error: 'KNJ sin configurar: guardá primero el token para detectar la instancia', code: 'knjpro_not_configured'});
+    const companyId = req.query?.knj_company_id || cfg.knj_company_id || null;
+    const botId = req.query?.bot_id || cfg.bot_id || null;
+    const client = createKnjproClient({token: cfg.token});
+    const rows = [];
+    let after;
+    for (let page = 0; page < 5; page++) {
+      const result = await client.instances({companyId: companyId || undefined, limit: 100, after});
+      rows.push(...(Array.isArray(result?.data) ? result.data : []));
+      after = result?.pagination?.next_after;
+      if (!after) break;
+    }
+    const instances = filterKnjproInstances(rows, {companyId, botId});
+    res.json({data: instances, current_instance_id: cfg.instance_id || null,
+      matches_current: instances.some(i => i.id === String(cfg.instance_id || ''))});
+  });
   route('get', '/status', async (req, res) => { const c = await configured(req, res); if (c) res.json(await c.client.instance(c.instance_id)); });
   route('get', '/qr', async (req, res) => { const c = await configured(req, res); if (c) res.type('png').send(Buffer.from(await c.client.qr(c.instance_id, 'png'))); });
   route('get', '/settings', async (req, res) => {

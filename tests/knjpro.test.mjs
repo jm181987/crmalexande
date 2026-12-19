@@ -174,3 +174,25 @@ test('config route stays reachable for owner when KNJPRO_ENABLED is off', async 
  const forbidden = await call('get /api/knjpro/config', {role: 'agent', company_id: owner.company_id});
  assert.equal(forbidden.statusCode, 403);
 });
+
+import {filterKnjproInstances} from '../server/knjpro.js';
+test('instance discovery filters by company/bot and maps status', () => {
+ const rows = [
+  {id: '3', company_id: '2', name: 'Mathias', runtime_status: 'connected', enabled: true},
+  {id: '1', company_id: '1', name: 'Kellybot', runtime_status: 'connected'},
+  {id: '4', company_id: '2', name: 'Otro', runtime_status: 'starting'},
+  {id: 'x', company_id: '2'}];
+ assert.deepEqual(filterKnjproInstances(rows, {companyId: '2', botId: '3'}),
+  [{id: '3', bot_id: '3', company_id: '2', name: 'Mathias', status: 'connected', connected: true, enabled: true}]);
+ assert.equal(filterKnjproInstances(rows, {companyId: '2'}).length, 2);
+ assert.equal(filterKnjproInstances(rows).length, 3);
+ assert.deepEqual(filterKnjproInstances(null, {companyId: '2'}), []);
+ assert.throws(() => filterKnjproInstances(rows, {companyId: 'x'}));
+});
+test('instances client lists with company filter', async () => {
+ const client = createKnjproClient({token, fetchImpl: async url => {
+  assert.equal(url, 'https://bots.knjpro.site/api/v1/admin/instances?limit=100&company_id=2');
+  return new Response(JSON.stringify({data: [{id: '3', company_id: '2', runtime_status: 'connected'}], pagination: {next_after: null}}));
+ }});
+ assert.equal((await client.instances({companyId: '2', limit: 100})).data[0].id, '3');
+});

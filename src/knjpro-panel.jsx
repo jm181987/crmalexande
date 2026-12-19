@@ -32,6 +32,10 @@ const STRINGS = {
     notConfigured: 'KNJ sin configurar: falta instancia o token (cargalos abajo).',
     companyDisabled: 'KNJ no está habilitado para esta empresa (activalo abajo y guardá).',
     loading: 'Consultando configuración…',
+    discover: 'Detectar instancia', discovering: 'Detectando…', useInstance: 'Usar y guardar esta instancia',
+    discoverNone: 'KNJ no devolvió instancias para esa empresa/bot. Revisá empresa, bot y que la clave tenga instances:read.',
+    discoverFound: 'Instancias encontradas en KNJ', currentInstance: 'actual',
+    confirmInstance: id => '¿Guardar la instancia ' + id + ' como instancia KNJ de esta empresa?',
     webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
   },
   pt: {
@@ -65,6 +69,10 @@ const STRINGS = {
     notConfigured: 'KNJ não configurado: falta instância ou token (preencha abaixo).',
     companyDisabled: 'KNJ não está habilitado para esta empresa (ative abaixo e salve).',
     loading: 'Consultando configuração…',
+    discover: 'Detectar instância', discovering: 'Detectando…', useInstance: 'Usar e salvar esta instância',
+    discoverNone: 'O KNJ não retornou instâncias para essa empresa/bot. Confira empresa, bot e se a chave tem instances:read.',
+    discoverFound: 'Instâncias encontradas no KNJ', currentInstance: 'atual',
+    confirmInstance: id => 'Salvar a instância ' + id + ' como instância KNJ desta empresa?',
     webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
   },
   en: {
@@ -98,6 +106,10 @@ const STRINGS = {
     notConfigured: 'KNJ not configured: instance or token missing (fill them in below).',
     companyDisabled: 'KNJ is not enabled for this company (enable it below and save).',
     loading: 'Loading config…',
+    discover: 'Detect instance', discovering: 'Detecting…', useInstance: 'Use and save this instance',
+    discoverNone: 'KNJ returned no instances for that company/bot. Check company, bot and that the key has instances:read.',
+    discoverFound: 'Instances found in KNJ', currentInstance: 'current',
+    confirmInstance: id => 'Save instance ' + id + ' as this company\'s KNJ instance?',
     webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
   }
 };
@@ -109,6 +121,7 @@ export default function KnjproPanel({lang = 'es'}) {
   const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false});
   const [webhookForm, setWebhookForm] = useState({url: '', secret: ''});
   const [webhookRemote, setWebhookRemote] = useState(undefined);
+  const [instances, setInstances] = useState(null);
   const [status, setStatus] = useState(null), [settings, setSettings] = useState(null);
   const [qr, setQr] = useState(''), [busy, setBusy] = useState(false), [notice, setNotice] = useState('');
   const active = useRef(null), url = useRef('');
@@ -138,16 +151,34 @@ export default function KnjproPanel({lang = 'es'}) {
   }
   useEffect(() => { refreshConfig().catch(() => {}); }, []);
 
-  async function saveConfig() {
-    if (!window.confirm(t.confirmSave)) return;
+  async function saveConfig(override) {
+    const payload = {...form, ...(override || {})};
+    if (!override && !window.confirm(t.confirmSave)) return;
     setBusy(true);
     try {
-      const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...form, confirm: true})});
+      const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...payload, confirm: true})});
       if (!r.ok) throw Error(await responseError(r));
-      setForm(f => ({...f, api_token: ''}));
+      setForm(f => ({...f, ...payload, api_token: ''}));
       setNotice(t.saved);
       await refreshConfig();
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
+  }
+  async function discoverInstances() {
+    setBusy(true); setNotice('');
+    try {
+      const q = new URLSearchParams();
+      if (form.knj_company_id) q.set('knj_company_id', form.knj_company_id);
+      if (form.bot_id) q.set('bot_id', form.bot_id);
+      const r = await fetch('/api/knjpro/instances?' + q, {credentials: 'same-origin', cache: 'no-store'});
+      if (!r.ok) throw Error(await responseError(r));
+      const result = await r.json();
+      setInstances(result.data || []);
+      if (!(result.data || []).length) setNotice(t.discoverNone);
+    } catch (e) { setInstances(null); setNotice(e.message || t.unavailable); } finally { setBusy(false); }
+  }
+  async function applyInstance(inst) {
+    if (!window.confirm(t.confirmInstance(inst.id))) return;
+    await saveConfig({instance_id: inst.id, knj_company_id: inst.company_id || form.knj_company_id, bot_id: inst.bot_id || form.bot_id});
   }
   async function runAction(action) {
     if (!window.confirm('¿Confirmás la acción ' + action + ' en la instancia KNJ?')) return;
@@ -231,9 +262,19 @@ export default function KnjproPanel({lang = 'es'}) {
       <label>{t.companyId}<input value={form.knj_company_id} onChange={e => setForm({...form, knj_company_id: e.target.value})} inputMode="numeric"/></label>
       <label>{t.botId}<input value={form.bot_id} onChange={e => setForm({...form, bot_id: e.target.value})} inputMode="numeric"/></label>
       <label>{t.instanceId}<input value={form.instance_id} onChange={e => setForm({...form, instance_id: e.target.value})} inputMode="numeric"/></label>
+      <div style={{display: 'grid', gap: 6}}>
+        <button type="button" disabled={busy || !cfg.configured} onClick={discoverInstances}>{busy ? t.discovering : t.discover}</button>
+        {instances && instances.length > 0 && <div style={{display: 'grid', gap: 6}}>
+          <p style={{margin: 0}}>{t.discoverFound}:</p>
+          {instances.map(inst => <div key={inst.id} style={{display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}}>
+            <span>#{inst.id}{inst.name ? ' · ' + inst.name : ''} · {inst.status}{String(form.instance_id) === inst.id ? ' · ' + t.currentInstance : ''}</span>
+            <button type="button" disabled={busy || String(form.instance_id) === inst.id} onClick={() => applyInstance(inst)}>{t.useInstance}</button>
+          </div>)}
+        </div>}
+      </div>
       <label>{t.token}<input type="password" autoComplete="new-password" value={form.api_token} onChange={e => setForm({...form, api_token: e.target.value})}/></label>
       <label><input type="checkbox" checked={form.enabled} onChange={e => setForm({...form, enabled: e.target.checked})}/> {t.enable}</label>
-      <button type="button" disabled={busy} onClick={saveConfig}>{t.save}</button>
+      <button type="button" disabled={busy} onClick={() => saveConfig()}>{t.save}</button>
       <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
         {['start', 'stop', 'restart', 'relink'].map(a => <button key={a} type="button" disabled={busy || !cfg.enabled} onClick={() => runAction(a)}>{a}</button>)}
       </div>
