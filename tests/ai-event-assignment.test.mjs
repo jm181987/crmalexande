@@ -39,7 +39,7 @@ test('every attending AI path routes the assignment event (inbound + bot outboun
   const knj = readFileSync(new URL('../server/knjpro-messaging.js',import.meta.url),'utf8');
   // BuilderBot/Sistema IA 2: signal extracted, outbound routes, duplicate retries.
   assert.match(bb,/extractRoutingSignal\(item,payload,data\)/);
-  assert.match(bb,/text:event\.direction==='inbound'\?event\.body:'',signal:event\.routing/);
+  assert.match(bb,/botText:event\.direction==='outbound'\?event\.body:'',signal:event\.routing/);
   assert.match(bb,/existing\.rowCount\)\{await routeInboundByArea/);
   // Plataforma/Evolution: fromMe routes by context, duplicate retries.
   assert.match(ev,/text:direction==='inbound'\?String\(body\):''/);

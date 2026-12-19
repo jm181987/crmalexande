@@ -2,7 +2,12 @@
 // (Ventas, Soporte, Cobranzas, ...). Inbound conversations are classified
 // against per-company keyword rules plus an optional bot signal; only a
 // confident match is auto-assigned. Anything else stays in the general
-// queue (unassigned) — never assigned at random. Manual assignment always
+// queue (unassigned) — never assigned at random. A confident (>=65%) area
+// always gets a responsible: the area agent, else the least-loaded active
+// agent, else owner/manager — never stuck in queue for a missing area load.
+// The sector named by the attending bot's own reply (e.g. Bazar) is the
+// truth and overrides generic inbound keywords (comprar -> Ventas).
+// Manual assignment always
 // wins (assignment_manual). Everything is scoped by company_id and the
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
 // in the CRM Zarko database.
@@ -89,10 +94,68 @@ export function extractRoutingSignal(...sources) {
   return null;
 }
 
+const BOT_AREA_STOP = new Set(('para que te se con por donde cuando como quien ' +
+  'a al el la los las un una unos unas de del en y e o u su tu mi es son va ' +
+  'van pueda puede pueden ayudarte atenderte atender atendera atenderan ' +
+  'pra com pelo pela pelos pelas do da dos das em no na nos nas ao aos ' +
+  'the to for you your will can and or of in on').split(' '));
+
+// The sector the attending bot names in its own reply is the truth, for
+// ANY area: a registered company area mentioned by name, or an explicit
+// "sector/área/derivo a X" naming a new one (Bazar, Juguetería, ...),
+// which then becomes selectable in Configurar áreas. Returns area or null.
+export function extractBotNamedArea(botText = '', rules = []) {
+  const raw = String(botText || '').trim();
+  if (!raw) return null;
+  const registered = [...new Map((rules || [])
+    .map(r => cleanAreaName(r?.area ?? r?.area_name)).filter(Boolean)
+    .map(name => [areaKey(name), name])).values()];
+  const canonical = name => registered.find(n => areaKey(n) === areaKey(name)) ||
+    (name ? name.charAt(0).toUpperCase() + name.slice(1) : null);
+  // 1) Explicit naming: sector/área/departamento/equipo/responsable de X,
+  //    derivo/transfiero/paso/encamino ... a/al/con X (es/pt/en).
+  const explicit =
+    raw.match(/(?:sector|setor|area|área|departamento|department|equipo|equipe|team|responsable|responsável|responsavel)\s+(?:de|del|da|do|das|dos|of\s+)?\s*([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})/iu) ||
+    raw.match(/(?:derivo|derivando|transfiero|transfiro|transferindo|paso|passo|encamino|encaminho|transfer(?:ring)? you|connect(?:ing)? you)[^.!?\n]{0,40}?(?:\ba\b|\bal\b|\bpara\b|\bcon\b|\bcom\b|\bto\b|\bwith\b)\s+(?:el\s+|la\s+|los\s+|las\s+|o\s+|a\s+|os\s+|as\s+|the\s+)?([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})/iu);
+  if (explicit) {
+    const words = explicit[1].trim().split(/\s+/);
+    const kept = [];
+    for (const word of words) {
+      if (BOT_AREA_STOP.has(normalizeAreaText(word))) break;
+      kept.push(word);
+    }
+    // A captured registered name wins whole; otherwise trim trailing
+    // filler already handled by stopwords, keep up to 3 words.
+    for (let n = kept.length; n >= 1; n--) {
+      const candidate = kept.slice(0, n).join(' ');
+      const match = registered.find(name => areaKey(name) === areaKey(candidate));
+      if (match) return match;
+    }
+    if (kept.length && !['sector','setor','area','departamento','equipo',
+        'equipe','responsable'].includes(normalizeAreaText(kept[0]))) {
+      return canonical(cleanAreaName(kept.join(' ')));
+    }
+  }
+  // 2) Any registered company area named in the reply (last mention is
+  //    the bot's final word on the sector).
+  const haystack = ' ' + normalizeAreaText(raw) + ' ';
+  let best = null;
+  for (const name of registered) {
+    const needle = ' ' + normalizeAreaText(name) + ' ';
+    const at = haystack.lastIndexOf(needle);
+    if (at >= 0 && (!best || at > best.at ||
+        (at === best.at && name.length > best.name.length))) {
+      best = {name, at};
+    }
+  }
+  return best?.name || null;
+}
+
 // Pure classifier. rules: [{area, keywords, enabled, priority}].
 // signal: optional bot hint {area, confidence} (KNJ webhook metadata).
-// Returns {area, confidence, matched, source} or null when nothing matches.
-export function classifyConversation({text = '', rules = [], signal = null} = {}) {
+// botText: the attending bot's reply; the sector it names mandates over
+// generic inbound keywords. Returns {area, confidence, matched, source}.
+export function classifyConversation({text = '', rules = [], signal = null, botText = ''} = {}) {
   const haystack = ' ' + normalizeAreaText(text) + ' ';
   const scored = [];
   for (const rule of rules || []) {
@@ -127,16 +190,29 @@ export function classifyConversation({text = '', rules = [], signal = null} = {}
   }
 
   const signalArea = cleanAreaName(signal?.area);
+  const rawConf = signal?.confidence === null || signal?.confidence === undefined ||
+    signal?.confidence === '' ? NaN : Number(signal.confidence);
+  const signalConfidence = Number.isFinite(rawConf)
+    ? Math.min(0.99, Math.max(0, rawConf > 1 ? rawConf / 100 : rawConf)) : 0.8;
+  // The bot-named sector mandates over generic keywords (comprar ->
+  // Ventas must not bury the Bazar the bot already named), for every area.
+  const botArea = extractBotNamedArea(botText, rules);
+  if (botArea) {
+    const sameSignal = signalArea && areaKey(signalArea) === areaKey(botArea);
+    return {area: botArea,
+      confidence: sameSignal && Number.isFinite(rawConf) && signalConfidence >= AREA_MIN_CONFIDENCE
+        ? signalConfidence : 0.9,
+      matched: [], source: 'bot_reply',
+      detail: 'respuesta del bot nombra el sector ' + botArea};
+  }
   if (signalArea) {
-    const raw = signal?.confidence === null || signal?.confidence === undefined ||
-      signal?.confidence === '' ? NaN : Number(signal.confidence);
-    const signalConfidence = Number.isFinite(raw)
-      ? Math.min(0.99, Math.max(0, raw > 1 ? raw / 100 : raw)) : 0.8;
-    if (!best || areaKey(best.area) === areaKey(signalArea)) {
-      best = {area: best?.area || signalArea,
-        confidence: Math.max(best?.confidence || 0, signalConfidence),
-        matched: best?.matched || [], source: best ? 'keywords+bot' : 'bot'};
-    } else if (signalConfidence > best.confidence) {
+    // A bot routing signal likewise mandates its area over keywords; its
+    // own confidence still decides >=65% vs queue-with-reason.
+    if (best && areaKey(best.area) === areaKey(signalArea)) {
+      best = {area: best.area,
+        confidence: Math.max(best.confidence, signalConfidence),
+        matched: best.matched, source: 'keywords+bot'};
+    } else {
       best = {area: signalArea, confidence: signalConfidence,
         matched: [], source: 'bot'};
     }
@@ -166,6 +242,23 @@ export function chooseAreaAgent(agents = [], area) {
   return candidates[0] || null;
 }
 
+// Fallback responsible when no active agent has the detected area loaded:
+// least-loaded active agent of the company; with no agents at all, the
+// owner (then manager), least loaded. Never another company's user — the
+// query filters by company_id and this only sees that company's rows.
+export function chooseFallbackResponsible(users = []) {
+  const active = (users || []).filter(u => u && u.is_active !== false)
+    .map(u => ({...u, _load: Number(u.open_conversations ?? u.open_count) || 0}));
+  const byLoad = (a, b) => a._load - b._load ||
+    String(a.name || '').localeCompare(String(b.name || '')) ||
+    String(a.id).localeCompare(String(b.id));
+  const agents = active.filter(u => u.role === 'agent').sort(byLoad);
+  if (agents.length) return agents[0];
+  const owners = active.filter(u => u.role === 'owner').sort(byLoad);
+  if (owners.length) return owners[0];
+  return active.filter(u => u.role === 'manager').sort(byLoad)[0] || null;
+}
+
 const missingSchema = error => ['42P01', '42703'].includes(error?.code);
 
 // Route one conversation after an inbound message. Never throws for a
@@ -187,7 +280,7 @@ async function loadAreaRouting(companyId, queryFn) {
          FROM users u
          LEFT JOIN conversations v
            ON v.assignee_id=u.id AND v.company_id=u.company_id
-        WHERE u.company_id=$1 AND u.role='agent' AND u.is_active=true
+        WHERE u.company_id=$1 AND u.role IN ('agent','owner','manager') AND u.is_active=true
         GROUP BY u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas`,
       [companyId])
   ]);
@@ -199,7 +292,7 @@ async function loadAreaRouting(companyId, queryFn) {
 }
 
 export async function routeConversationByArea(
-  {companyId, conversationId, text = '', signal = null}, queryFn, preloaded = null) {
+  {companyId, conversationId, text = '', signal = null, botText = ''}, queryFn, preloaded = null) {
   try {
     const routing = preloaded || await loadAreaRouting(companyId, queryFn);
     const minConfidence = AREA_MIN_CONFIDENCE;
@@ -227,15 +320,17 @@ export async function routeConversationByArea(
     // chat; a vague follow-up falls back to recent context and keeps the
     // current responsible. Manual assignment was already excluded above.
     const latestDecision = classifyConversation(
-      {text, rules: routing.rules, signal});
+      {text, rules: routing.rules, signal, botText});
     const decision = latestDecision && latestDecision.confidence >= minConfidence
       ? latestDecision
-      : classifyConversation({text: context, rules: routing.rules, signal});
+      : classifyConversation({text: context, rules: routing.rules, signal, botText});
     const confident = decision && decision.confidence >= minConfidence;
     const decisionReason = decision
-      ? (decision.matched?.length
-          ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
-          : 'Área ' + decision.area + ' · señal del bot')
+      ? (decision.detail
+          ? 'Área ' + decision.area + ' · ' + decision.detail
+          : decision.matched?.length
+            ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
+            : 'Área ' + decision.area + ' · señal del bot')
       : 'Sin área clara';
 
     if (!routing.enabled) {
@@ -301,8 +396,8 @@ export async function routeConversationByArea(
 
     // A confident bot sector (e.g. TV -> Electrónicos) becomes a real,
     // selectable company area when it does not exist yet. Assignment then
-    // proceeds normally; with no agent in that area it falls to the
-    // general/area queue below, never denying the transfer.
+    // proceeds normally; with no agent in that area the fallback
+    // responsible below takes it, never denying the transfer.
     if (!routing.rules.some(r => areaKey(r.area ?? r.area_name) === areaKey(decision.area))) {
       const keywords = decision.matched?.length ? decision.matched : [decision.area];
       await queryFn(
@@ -314,6 +409,7 @@ export async function routeConversationByArea(
       routing.rules.push({area: decision.area, keywords, enabled: true, priority: 10});
     }
     let agent = chooseAreaAgent(routing.agents, decision.area);
+    let fallback = false;
     // Stability: re-running routing (history import, vague follow-up) must
     // not bounce a chat between agents of the same area by load alone.
     if (agent && current.assignment_source === 'area' && current.assignee_id &&
@@ -323,12 +419,33 @@ export async function routeConversationByArea(
         chooseAreaAgent([a], decision.area));
       if (currentAgent) agent = currentAgent;
     }
-    const reason = decision.matched.length
-      ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
-      : 'Área ' + decision.area + ' · señal del bot';
     if (!agent) {
-      const clear = ['round_robin', 'area', 'area_unassigned', null, undefined]
-        .includes(current.assignment_source);
+      // >=65% is never stuck in queue just because nobody has this area
+      // loaded: least-loaded active agent takes it, else owner/manager.
+      // A previous fallback responsible for the same area stays (no bounce
+      // by load); loading the area on an agent + saving reassigns it there.
+      const currentFallback = current.assignment_source === 'area_fallback' &&
+        current.assignee_id &&
+        areaKey(current.assignment_area) === areaKey(decision.area)
+        ? routing.agents.find(a => String(a.id) === String(current.assignee_id))
+        : null;
+      agent = currentFallback || chooseFallbackResponsible(routing.agents);
+      fallback = Boolean(agent);
+    }
+    const pct = Math.round(decision.confidence * 100) + '%';
+    const reason = fallback
+      ? decision.area + ' ' + pct + ' · sin agente del área, asignado a ' +
+        (agent.name || 'responsable') + ' por disponibilidad'
+      : decision.detail
+        ? 'Área ' + decision.area + ' · ' + pct + ' · ' + decision.detail
+        : decision.matched.length
+          ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
+          : 'Área ' + decision.area + ' · señal del bot';
+    if (!agent) {
+      // Only when the company has no active agent/owner/manager at all.
+      const clear = ['round_robin', 'area', 'area_fallback', 'area_unassigned',
+        null, undefined].includes(current.assignment_source);
+      const queueReason = reason + ' · sin responsable activo en la empresa';
       await queryFn(
         `UPDATE conversations
             SET assignee_id=CASE WHEN $5 THEN NULL ELSE assignee_id END,
@@ -336,36 +453,39 @@ export async function routeConversationByArea(
                 assignment_reason=$4,assignment_confidence=$6,
                 assignment_updated_at=now(),updated_at=now()
           WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
-        [conversationId, companyId, decision.area,
-         reason + ' · sin agente activo con área ' + decision.area + ' cargada', clear, decision.confidence]);
+        [conversationId, companyId, decision.area, queueReason, clear,
+         decision.confidence]);
       if (current.assignment_area !== decision.area || current.assignee_id) {
         await recordEvent(queryFn, companyId, conversationId, null,
-          decision.area, 'area_unassigned',
-          reason + ' · sin agente activo con área ' + decision.area + ' cargada', decision.confidence);
+          decision.area, 'area_unassigned', queueReason, decision.confidence);
       }
       return {routed: false, reason: 'no_agent', decision};
     }
 
+    const source = fallback ? 'area_fallback' : 'area';
     const changed = String(current.assignee_id || '') !== String(agent.id) ||
-      current.assignment_area !== decision.area;
+      current.assignment_area !== decision.area ||
+      current.assignment_source !== source;
     await queryFn(
       `UPDATE conversations
-          SET assignee_id=$3,assignment_area=$4,assignment_source='area',
+          SET assignee_id=$3,assignment_area=$4,assignment_source=$7,
               assignment_reason=$5,assignment_confidence=$6,
               assignment_updated_at=now(),updated_at=now()
         WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
       [conversationId, companyId, agent.id, decision.area, reason,
-       decision.confidence]);
+       decision.confidence, source]);
     await queryFn(
       'UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
       [current.contact_id, agent.id, companyId]).catch(() => {});
     if (changed) {
       agent.open_conversations = (Number(agent.open_conversations) || 0) + 1;
       await recordEvent(queryFn, companyId, conversationId, agent.id,
-        decision.area, decision.source, reason, decision.confidence);
+        decision.area, fallback ? 'area_fallback' : decision.source,
+        reason, decision.confidence);
     }
     return {routed: true, agent_id: agent.id, agent_name: agent.name,
-      area: decision.area, confidence: decision.confidence, reason};
+      area: decision.area, confidence: decision.confidence, reason,
+      fallback, source};
   } catch (error) {
     if (missingSchema(error)) return {routed: false, reason: 'sql_pending'};
     throw error;
@@ -400,7 +520,8 @@ export async function routeConversationsByArea(companyId, items, queryFn) {
   for (const item of unique) {
     const result = await routeInboundByArea(
       {companyId, conversationId: item.conversationId,
-       text: item.text || '', signal: item.signal || null}, queryFn, routing);
+       text: item.text || '', signal: item.signal || null,
+       botText: item.botText || ''}, queryFn, routing);
     if (result.routed) summary.assigned++;
     else if (result.reason === 'general_queue') summary.general_queue++;
     else if (result.reason === 'no_agent' || result.reason === 'disabled') summary.no_agent++;
@@ -500,20 +621,30 @@ export function validateAgentAreaConfig(body) {
 // already calculated but left queued must take their responsible without
 // waiting for another customer message or a manual history sync.
 export async function rerouteQueuedAreaConversations(companyId, queryFn) {
+  // Existing queue for an area (pre-fallback area_unassigned chats) and
+  // provisional fallback assignments: after loading the area on an agent
+  // and saving, these move to that agent. The latest bot reply is fed
+  // back in so a sector it named (Bazar) beats the stored generic area.
   const queued = await queryFn(
     `SELECT v.id,v.assignment_area,v.assignment_confidence,
             (SELECT m.body FROM messages m
               WHERE m.conversation_id=v.id AND m.direction='inbound'
-              ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS latest_body
+              ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS latest_body,
+            (SELECT m.body FROM messages m
+              WHERE m.conversation_id=v.id AND m.direction='outbound'
+                AND m.sender_id IS NULL
+              ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS latest_bot_body
        FROM conversations v
-      WHERE v.company_id=$1 AND v.assignee_id IS NULL
-        AND v.assignment_manual=false
-        AND (v.assignment_source IS NULL OR
-             v.assignment_source IN ('general_queue','area_unassigned'))
+      WHERE v.company_id=$1 AND v.assignment_manual=false
+        AND ((v.assignee_id IS NULL AND
+              (v.assignment_source IS NULL OR
+               v.assignment_source IN ('general_queue','area_unassigned')))
+             OR v.assignment_source='area_fallback')
       ORDER BY v.updated_at DESC LIMIT 200`, [companyId]);
   const items = queued.rows.map(row => ({
     conversationId: row.id,
     text: row.latest_body || '',
+    botText: row.latest_bot_body || '',
     signal: row.assignment_area && Number(row.assignment_confidence) >= AREA_MIN_CONFIDENCE
       ? {area: row.assignment_area, confidence: Number(row.assignment_confidence)}
       : null

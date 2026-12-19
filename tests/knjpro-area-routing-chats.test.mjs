@@ -109,10 +109,10 @@ function fakeDb() {
         conv.assignment_source = 'area_unassigned';
         conv.assignment_reason = params[3];
         conv.assignment_confidence = params[5];
-      } else if (s.includes("assignment_source='area'")) {
+      } else if (s.includes('assignment_source=$7')) {
         conv.assignee_id = params[2];
         conv.assignment_area = params[3];
-        conv.assignment_source = 'area';
+        conv.assignment_source = params[6];
         conv.assignment_reason = params[4];
         conv.assignment_confidence = params[5];
       }
