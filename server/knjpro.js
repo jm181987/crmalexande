@@ -74,6 +74,28 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch } = {})
   });
 }
 
+// Instance discovery: KNJ lists instances as local bots (id = instance id,
+// company_id, runtime_status). Filter by the company/bot the owner loaded so
+// a wrong hand-typed instance ID (e.g. the company ID) can be corrected.
+export function filterKnjproInstances(rows, {companyId, botId} = {}) {
+  const want = v => v === null || v === undefined || v === '' ? null : String(v);
+  const company = want(companyId), bot = want(botId);
+  if (company && !NUM.test(company)) throw new TypeError('Invalid KNJ company ID');
+  if (bot && !NUM.test(bot)) throw new TypeError('Invalid KNJ bot ID');
+  return (Array.isArray(rows) ? rows : [])
+    .filter(r => r && NUM.test(String(r.id ?? '')))
+    .filter(r => !company || String(r.company_id ?? '') === company)
+    .filter(r => !bot || String(r.id) === bot)
+    .map(r => ({
+      id: String(r.id), bot_id: String(r.id),
+      company_id: r.company_id == null ? null : String(r.company_id),
+      name: typeof r.name === 'string' ? r.name.slice(0, 100) : null,
+      status: typeof r.runtime_status === 'string' ? r.runtime_status : (typeof r.status === 'string' ? r.status : 'unknown'),
+      connected: (r.runtime_status || r.status) === 'connected',
+      enabled: r.enabled !== false
+    }));
+}
+
 export function validateSettingsPatch(body){
   if(!body||typeof body!=='object'||Array.isArray(body))throw new TypeError('Invalid settings');
   const out={};
