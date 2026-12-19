@@ -34,6 +34,7 @@ import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions} from './user-permissions.js';
+import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
@@ -559,9 +560,30 @@ app.get('/api/dashboard/whatsapp-incoming',auth,asyncRoute(async(req,res)=>{
  const since=String(req.query.since||'');
  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(since)||!Number.isFinite(Date.parse(since)))return res.status(400).json({error:'Invalid cursor'});
  const u=req.user;
- let r;try{r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,v.assignment_area,v.assignment_reason,c.name AS contact_name,c.phone AS contact_phone,au.name AS assignee_name,au.agent_area AS assignee_area FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id LEFT JOIN public.users au ON au.id=v.assignee_id AND au.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}catch(e){if(e?.code!=='42703')throw e;r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,c.name AS contact_name,c.phone AS contact_phone FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}
+ let r;try{r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,v.assignee_id,v.assignment_area,v.assignment_reason,c.name AS contact_name,c.phone AS contact_phone,au.name AS assignee_name,au.agent_area AS assignee_area FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id LEFT JOIN public.users au ON au.id=v.assignee_id AND au.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}catch(e){if(e?.code!=='42703')throw e;r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,c.name AS contact_name,c.phone AS contact_phone FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}
+ // Assignment alerts ride this same poll: no extra requests. Agents get
+ // only their own (blocking modal); owner/manager get the company's as an
+ // informative notice. Only events still matching the current assignee.
+ let assignments=[];
+ const assignmentsSince=String(req.query.assignments_since||'');
+ if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(assignmentsSince)&&Number.isFinite(Date.parse(assignmentsSince))){
+  try{
+   const scope=assignmentAlertScope(u);
+   const a=await query(`SELECT e.id,e.conversation_id,e.assignee_id,e.area,e.source,e.reason,e.confidence,e.created_at,
+     au.name AS assignee_name,c.name AS contact_name,c.phone AS contact_phone,v.unread_count,
+     (SELECT m.body FROM public.messages m WHERE m.conversation_id=v.id AND m.direction='inbound' ORDER BY m.created_at DESC LIMIT 1) AS last_message
+    FROM public.crm_assignment_events e
+    JOIN public.conversations v ON v.id=e.conversation_id AND v.company_id=e.company_id AND v.assignee_id=e.assignee_id
+    JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id
+    LEFT JOIN public.users au ON au.id=e.assignee_id AND au.company_id=e.company_id
+    WHERE e.company_id=$1 AND e.assignee_id IS NOT NULL AND e.created_at>$2::timestamptz
+      AND ($3::uuid IS NULL OR e.assignee_id=$3)
+    ORDER BY e.created_at DESC LIMIT 20`,[u.company_id,assignmentsSince,scope==='mine'?u.id:null]);
+   assignments=a.rows.reverse().map(row=>shapeAssignmentAlert(row,u.id));
+  }catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ }
  res.set('Cache-Control','no-store');
- res.json({items:r.rows});
+ res.json({items:r.rows,assignments});
 }));
 // Tenant-scoped WhatsApp audit: do not guess the origin of webhook outbound messages.
 app.get('/api/dashboard/whatsapp-activity',auth,asyncRoute(async(req,res)=>{
