@@ -41,7 +41,8 @@ const call=async(url,method='GET',body,opts={})=>{try{return await callOnce(url,
 // WhatsApp provider is cached (30 s, in-flight deduped): selecting a
 // conversation or sending used to re-ask /whatsapp-provider every time.
 const whatsappProviderCache=createProviderCache(()=>call('/whatsapp-provider'));
-const getWhatsappProvider=async(force=false)=>(await whatsappProviderCache.get(force)).provider;
+let providerTenantKey=null;
+const getWhatsappProvider=async(force=false)=>(await whatsappProviderCache.get(force,providerTenantKey)).provider;
 const knjSyncAt=new Map();
 // Polling that pauses while the tab is hidden and backs off after errors
 // (Retry-After wins on 429) instead of hammering the CRM limiter from every
@@ -70,6 +71,7 @@ useEffect(()=>{if(!user){setIsPlatformAdmin(false);return;}call('/platform/me').
 const t=tr[lang],reload=()=>setTick(n=>n+1);
 const leaveSupport=async()=>{await call('/platform/support/end','POST');window.location.reload()};
 useEffect(()=>{call('/auth/me').then(r=>setUser(r.user)).catch(()=>setUser(null))},[]);
+useEffect(()=>{providerTenantKey=user?(String(user.id)+':'+String(user.company_id)):null;knjSyncAt.clear()},[user?.id,user?.company_id]);
 const allowedPage=k=>user?.role==='owner'||myPermissions[k]?.view===true;
 
 useEffect(()=>{if(user&&user.role!=='owner'&&!allowedPage(page)){const first=permissionModuleKeys.find(k=>allowedPage(k));if(first)setPage(first)}},[user,page,myPermissions]);

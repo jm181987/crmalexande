@@ -574,15 +574,22 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
 
 // --- Inbound webhook ---------------------------------------------------------
 
-async function configByInstance(instanceId) {
+// Resolve the owning company for a KNJ instance. Fail closed if the same
+// instance_id were ever configured by two companies: delivering a webhook
+// to the wrong tenant is worse than dropping it.
+export async function configByInstance(instanceId, queryFn = query) {
   const attempts = [
     'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true',
     'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true'
   ];
   for (const sql of attempts) {
     try {
-      const r = await query(sql, [instanceId]);
-      if (r.rowCount) return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+      const r = await queryFn(sql, [instanceId]);
+      if (r.rowCount) {
+        const companies = new Set(r.rows.map(row => String(row.company_id)));
+        if (companies.size > 1) return null;
+        return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+      }
       break;
     } catch (e) {
       if (e?.code === '42P01') return null;

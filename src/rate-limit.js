@@ -52,9 +52,12 @@ export function shouldKnjSync({lastAt = 0, now = Date.now(), hidden = false, ttl
 // provider in Settings.
 export const PROVIDER_CACHE_TTL_MS = 30000;
 export function createProviderCache(loader, {ttlMs = PROVIDER_CACHE_TTL_MS, now = () => Date.now()} = {}) {
-  let value = null, at = 0, pending = null;
+  let value = null, at = 0, pending = null, tenantKey = null;
   return {
-    async get(force = false) {
+    // tenantKey = user/company identity: switching tenant (logout/login or
+    // support mode) must never reuse the previous tenant's provider.
+    async get(force = false, key = null) {
+      if (key !== tenantKey) { tenantKey = key; value = null; at = 0; pending = null; }
       if (!force && value !== null && now() - at < ttlMs) return value;
       if (pending) return pending;
       pending = Promise.resolve()
@@ -64,7 +67,7 @@ export function createProviderCache(loader, {ttlMs = PROVIDER_CACHE_TTL_MS, now 
       return pending;
     },
     set(result) { value = result; at = now(); },
-    invalidate() { value = null; at = 0; },
+    invalidate() { value = null; at = 0; pending = null; },
     peek() { return value; }
   };
 }
