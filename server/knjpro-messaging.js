@@ -53,7 +53,8 @@ function rowConfig(c) {
     knj_company_name: c.knj_company_name || null,
     bot_name: c.bot_name || null,
     configured_by: c.configured_by || null,
-    configured_at: c.configured_at || null
+    configured_at: c.configured_at || null,
+    configured_actor_mode: c.configured_actor_mode || null
   };
 }
 
@@ -61,6 +62,7 @@ export async function knjproCompanyConfig(companyId) {
   // Newest columns first; each fallback keeps older manual SQL states working
   // (scripts/knjpro.sql -> knjpro-messaging.sql -> knjpro-parity.sql).
   const attempts = [
+    'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone,key_scope,knj_company_name,bot_name,configured_by,configured_at,configured_actor_mode FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone,key_scope,knj_company_name,bot_name,configured_by,configured_at FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE company_id=$1',
     'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE company_id=$1',

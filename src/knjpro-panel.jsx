@@ -27,7 +27,9 @@ const STRINGS = {
     confirmWebhook: '¿Registrar este webhook en la instancia KNJ?',
     confirmDeleteWebhook: '¿Eliminar el webhook de la instancia KNJ?',
     serverDisabled: 'KNJPRO_ENABLED no está activo en el servidor: podés cargar y guardar la configuración, pero KNJ no va a funcionar hasta activarlo en las variables de entorno y redesplegar.',
-    forbidden: 'Solo el propietario de la empresa puede configurar KNJ.',
+    forbidden: 'Solo el propietario de la empresa o un administrador global en modo soporte puede configurar KNJ.',
+    globalAdminBanner: company => '🛡️ Estás configurando KNJ como administrador global en modo soporte' + (company ? ' para ' + company : ' para esta empresa') + '. Los cambios quedan auditados a tu nombre y solo afectan a esta empresa.',
+    actorOwner: 'propietario', actorGlobalAdmin: 'administrador global en modo soporte',
     loadError: 'No se pudo leer la configuración KNJ del servidor. El formulario queda visible; reintentá en unos segundos.',
     missingTable: 'Falta aplicar scripts/knjpro.sql en la base de datos.',
     missingColumns: 'Falta aplicar scripts/knjpro-messaging.sql en la base de datos.',
@@ -57,7 +59,7 @@ const STRINGS = {
     globalKeyHint: 'Si pegás una clave global KNJ, los selectores van a listar todas las empresas KNJ. Elegí la de esta empresa del CRM y guardá con cuidado.',
     confirmGlobalSave: (company, bot) => '⚠️ Clave global: vas a guardar ' + company + ' / ' + bot + ' como empresa/bot KNJ de esta empresa del CRM. ¿Confirmás?',
     companyKey: 'Clave de empresa KNJ: solo ve su propia empresa.',
-    auditLine: (who, when, company, bot, scope) => 'Última configuración KNJ: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · clave ' + scope : ''),
+    auditLine: (who, when, company, bot, scope, actor) => 'Última configuración KNJ: ' + who + (actor ? ' (' + actor + ')' : '') + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · clave ' + scope : ''),
     auditUnknown: 'sin registro'
   },
   pt: {
@@ -84,7 +86,9 @@ const STRINGS = {
     confirmWebhook: 'Registrar este webhook na instância KNJ?',
     confirmDeleteWebhook: 'Remover o webhook da instância KNJ?',
     serverDisabled: 'KNJPRO_ENABLED não está ativo no servidor: você pode preencher e salvar a configuração, mas o KNJ só funcionará após ativá-lo nas variáveis de ambiente e redeployar.',
-    forbidden: 'Somente o proprietário da empresa pode configurar o KNJ.',
+    forbidden: 'Somente o proprietário da empresa ou um administrador global em modo suporte pode configurar o KNJ.',
+    globalAdminBanner: company => '🛡️ Você está configurando o KNJ como administrador global em modo suporte' + (company ? ' para ' + company : ' para esta empresa') + '. As alterações ficam auditadas em seu nome e só afetam esta empresa.',
+    actorOwner: 'proprietário', actorGlobalAdmin: 'administrador global em modo suporte',
     loadError: 'Não foi possível ler a configuração KNJ do servidor. O formulário continua visível; tente novamente em alguns segundos.',
     missingTable: 'Falta aplicar scripts/knjpro.sql no banco de dados.',
     missingColumns: 'Falta aplicar scripts/knjpro-messaging.sql no banco de dados.',
@@ -114,7 +118,7 @@ const STRINGS = {
     globalKeyHint: 'Se colar uma chave global KNJ, os seletores vão listar todas as empresas KNJ. Escolha a desta empresa do CRM e salve com cuidado.',
     confirmGlobalSave: (company, bot) => '⚠️ Chave global: você vai salvar ' + company + ' / ' + bot + ' como empresa/bot KNJ desta empresa do CRM. Confirmar?',
     companyKey: 'Chave de empresa KNJ: só enxerga a própria empresa.',
-    auditLine: (who, when, company, bot, scope) => 'Última configuração KNJ: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · chave ' + scope : ''),
+    auditLine: (who, when, company, bot, scope, actor) => 'Última configuração KNJ: ' + who + (actor ? ' (' + actor + ')' : '') + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · chave ' + scope : ''),
     auditUnknown: 'sem registro'
   },
   en: {
@@ -141,7 +145,9 @@ const STRINGS = {
     confirmWebhook: 'Register this webhook on the KNJ instance?',
     confirmDeleteWebhook: 'Remove the webhook from the KNJ instance?',
     serverDisabled: 'KNJPRO_ENABLED is not active on the server: you can fill in and save the config, but KNJ will not work until it is enabled in the environment variables and redeployed.',
-    forbidden: 'Only the company owner can configure KNJ.',
+    forbidden: 'Only the company owner or a global administrator in support mode can configure KNJ.',
+    globalAdminBanner: company => '🛡️ You are configuring KNJ as a global administrator in support mode' + (company ? ' for ' + company : ' for this company') + '. Changes are audited under your name and only affect this company.',
+    actorOwner: 'owner', actorGlobalAdmin: 'global administrator in support mode',
     loadError: 'Could not read the KNJ config from the server. The form stays visible; retry in a few seconds.',
     missingTable: 'scripts/knjpro.sql has not been applied to the database yet.',
     missingColumns: 'scripts/knjpro-messaging.sql has not been applied to the database yet.',
@@ -171,7 +177,7 @@ const STRINGS = {
     globalKeyHint: 'If you paste a global KNJ key, the selectors will list every KNJ company. Pick this CRM company\'s one and save carefully.',
     confirmGlobalSave: (company, bot) => '⚠️ Global key: you are about to save ' + company + ' / ' + bot + ' as this CRM company\'s KNJ company/bot. Confirm?',
     companyKey: 'KNJ company key: it only sees its own company.',
-    auditLine: (who, when, company, bot, scope) => 'Last KNJ config: ' + who + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · ' + scope + ' key' : ''),
+    auditLine: (who, when, company, bot, scope, actor) => 'Last KNJ config: ' + who + (actor ? ' (' + actor + ')' : '') + ' · ' + when + ' · ' + company + ' / ' + bot + (scope ? ' · ' + scope + ' key' : ''),
     auditUnknown: 'no record'
   }
 };
@@ -361,6 +367,7 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
   const cfg = config || {enabled: false, configured: false, messaging: false, webhook_ready: false, webhook_configured: false};
   return <div className="panel" style={{padding: 20, marginBottom: 18, display: 'grid', gap: 12}}>
     <h3>{t.title}</h3><p>{t.intro}</p>
+    {config?.actor?.mode === 'global_admin_support' && <p role="alert" style={{margin: 0, padding: '10px 12px', border: '1px solid #b45309', borderRadius: 8, background: 'rgba(245,158,11,.14)'}}>{t.globalAdminBanner(companyName)}</p>}
     <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
       <button type="button" disabled={busy} onClick={() => load('status')}>{t.status}</button>
       <button type="button" disabled={busy || !cfg.enabled} onClick={() => load('qr')}>{t.qr}</button>
@@ -390,7 +397,8 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
         config.audit.configured_at ? new Date(config.audit.configured_at).toLocaleString(lang) : t.auditUnknown,
         (config.knj_company_name ? config.knj_company_name + ' ' : '') + '#' + (config.audit.knj_company_id || config.knj_company_id || '?'),
         (config.bot_name ? config.bot_name + ' ' : '') + '#' + (config.audit.bot_id || config.bot_id || '?'),
-        config.audit.key_scope || config.key_scope || '')}</p>}
+        config.audit.key_scope || config.key_scope || '',
+        config.audit.actor_mode === 'global_admin_support' ? t.actorGlobalAdmin : config.audit.actor_mode === 'owner' ? t.actorOwner : '')}</p>}
       {!cfg.configured && <p role="status" style={{margin: 0}}>{t.saveTokenFirst}</p>}
       {options?.errors?.companies?.startsWith('forbidden_scope') && <p role="alert" style={{margin: 0}}>{t.scopeError('companies:read')}</p>}
       {options?.errors?.bots === 'forbidden_scope' && <p role="alert" style={{margin: 0}}>{t.scopeError('bots:read')}</p>}

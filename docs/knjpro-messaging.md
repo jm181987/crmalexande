@@ -25,14 +25,16 @@ Piloto por entorno (una sola empresa, sin fila en base de datos):
 
 1. Aplicar el SQL manualmente (idempotente, nunca automático), en orden:
    `scripts/knjpro.sql`, `scripts/knjpro-messaging.sql`,
-   `scripts/knjpro-parity.sql` y `scripts/knjpro-global-key.sql` (alcance de
-   la clave + auditoría de configuración, ver abajo). El de paridad agrega el estado de pausa IA por
+   `scripts/knjpro-parity.sql`, `scripts/knjpro-global-key.sql` (alcance de
+   la clave + auditoría de configuración) y
+   `scripts/knjpro-global-admin.sql` (auditoría del admin global, ver abajo). El de paridad agrega el estado de pausa IA por
    conversación (`crm_knjpro_contact_ai`), el número comercial
    (`crm_knjpro_settings.commercial_phone`), el origen del mensaje
    (`messages.knjpro_origin`) y un índice de contactos por dígitos del
    teléfono. El código degrada sin romper si todavía no se aplicó.
 2. Definir `KNJPRO_ENABLED=true` y `KNJPRO_ENCRYPTION_KEY` y redesplegar.
-3. En el panel KNJ (Integraciones, solo owner): cargar ID de empresa KNJ,
+3. En el panel KNJ (Integraciones, owner de la empresa o admin global en
+   modo soporte sobre esa empresa): cargar ID de empresa KNJ,
    ID de bot, token y número comercial; detectar la instancia; marcar
    *Habilitar KNJ* y guardar. Consultar estado y escanear el QR si hace
    falta (start/stop/restart/relink están en el mismo panel).
@@ -155,15 +157,22 @@ sobre esa empresa/bot/instancia.
 
 Aislamiento (multiempresa/multiusuario, solo flujo KNJ):
 
-- Cada empresa del CRM opera **solo** la empresa/bot/instancia KNJ que su
-  owner eligió y guardó en su fila de `crm_knjpro_settings`; ningún pedido
-  puede apuntar a otra empresa KNJ.
-- Solo el **owner** puede ver/cambiar la configuración (agente, manager y
-  modo soporte reciben 403).
+- Cada empresa del CRM opera **solo** la empresa/bot/instancia KNJ que se
+  eligió y guardó en su fila de `crm_knjpro_settings`; ningún pedido puede
+  apuntar a otra empresa KNJ.
+- Solo el **owner** de la empresa o un **administrador global verificado**
+  (`crm_platform_admins`) en **modo soporte sobre esa empresa activa**
+  puede ver/cambiar la configuración, usar los selectores, guardar token,
+  habilitar, registrar/quitar el webhook y elegir el proveedor principal.
+  Agente, manager y una sesión de soporte sin membresía global vigente
+  reciben 403: el modo soporte nunca se confía sin re-verificar la
+  membresía en base en cada pedido. El panel avisa en es/pt/en cuando se
+  está configurando como administrador global en modo soporte.
 - Un bot/instancia ya tomado por otra empresa del CRM no se puede robar ni
   con clave global (409 `knjpro_already_claimed`, sin nombrar a la otra
   empresa; hay que liberarlo desde esa empresa). Reconfigurar la **misma**
-  empresa del CRM (Mathias 3 → Barão 4) sí está permitido para su owner.
+  empresa del CRM (Mathias 3 → Barão 4) sí está permitido para su owner o
+  para el admin global en soporte sobre esa empresa.
 - La selección se valida contra lo que el token ve: empresa/bot/instancia
   invisibles o mezclados se rechazan (409 `knjpro_selection_mismatch`). Si
   KNJ no lista nada (clave limitada sin scopes de lectura), los IDs manuales
@@ -171,7 +180,12 @@ Aislamiento (multiempresa/multiusuario, solo flujo KNJ):
 - El token nunca se devuelve al frontend ni a otra empresa del CRM: viaja
   solo al guardar, queda cifrado AES-256-GCM y las respuestas/auditoría solo
   traen alcance, nombres e IDs.
-- Cada guardado queda auditado en `crm_knjpro_config_audit` (quién, cuándo,
+- Cada guardado, registro/baja de webhook y elección de proveedor queda
+  auditado en `crm_knjpro_config_audit` (quién, cuándo, acción, modo del
+  actor `owner` vs `global_admin_support`, empresa de origen del admin,
   empresa/bot/instancia KNJ elegidos y anteriores, alcance de la clave,
-  cantidad de empresas visibles, si se reemplazó el token) y la última
-  configuración se ve en el panel KNJ, solo para el owner.
+  cantidad de empresas visibles, si se reemplazó el token; nunca el token)
+  y la última configuración se ve en el panel KNJ, solo para el owner o el
+  admin global en soporte. Hasta aplicar `scripts/knjpro-global-admin.sql`
+  la configuración funciona igual y la auditoría solo pierde el modo del
+  actor.

@@ -76,7 +76,23 @@ export function registerBuilderbot(app,auth){
    try{const response=await fetch(base+'/instance/connectionState/'+encodeURIComponent(e.rows[0].name),{headers:{apikey:process.env.EVOLUTION_API_KEY},signal:AbortSignal.timeout(12000)});const data=await response.json().catch(()=>({}));if(!response.ok||!['open','connected'].includes(String(data.instance?.state||data.state||'').toLowerCase()))return res.status(409).json({error:'Evolution API no tiene una instancia conectada'})}catch{return res.status(502).json({error:'No se pudo verificar Evolution API'})}
   }
   try{await query('INSERT INTO public.crm_whatsapp_provider_settings(company_id,provider) VALUES($1,$2) ON CONFLICT(company_id) DO UPDATE SET provider=EXCLUDED.provider,updated_at=now()',[req.user.company_id,provider])}catch(e){if(missingProviderTable(e))return res.status(503).json({error:'Falta aplicar la migración de WhatsApp. Ejecutá npm run db:migrate en el servidor.'});throw e}
-  res.json({provider,ok:true});
+  // Audit who chose the provider and in which actor mode (owner vs verified
+  // global admin in support mode on this active company). Degrades until
+  // scripts/knjpro-global-admin.sql is applied; never stores any token.
+  const actor={mode:req.user.support_mode?'global_admin_support':'owner',support_mode:!!req.user.support_mode,company_id:req.user.company_id,home_company_id:req.user.home_company_id||req.user.company_id};
+  let audited=false;
+  try{
+   const cfg=provider==='knjpro'?await knjproCompanyConfig(req.user.company_id).catch(()=>null):null;
+   const base=[req.user.company_id,req.user.id||null,cfg?.knj_company_id||null,cfg?.bot_id||null,cfg?.instance_id||null,cfg?.knj_company_name||null,cfg?.bot_name||null,cfg?.key_scope||'unknown',0,provider==='knjpro',false,null,null,null];
+   try{
+    await query(`INSERT INTO public.crm_knjpro_config_audit(company_id,configured_by,knj_company_id,bot_id,instance_id,knj_company_name,bot_name,key_scope,visible_company_count,enabled,token_replaced,previous_knj_company_id,previous_bot_id,previous_instance_id,action,actor_mode,actor_home_company_id,provider) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'provider_select',$15,$16,$17)`,[...base,actor.mode,actor.home_company_id,provider]);
+   }catch(e){
+    if(e?.code!=='42703')throw e;
+    await query(`INSERT INTO public.crm_knjpro_config_audit(company_id,configured_by,knj_company_id,bot_id,instance_id,knj_company_name,bot_name,key_scope,visible_company_count,enabled,token_replaced,previous_knj_company_id,previous_bot_id,previous_instance_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,base);
+   }
+   audited=true;
+  }catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')console.error('Provider audit failed',e?.code||e?.message)}
+  res.json({provider,ok:true,audited,actor});
  }));
  app.post('/api/conversations/:id/builderbot-send',auth,operator,wrap(async(req,res)=>{
   const selected=await selectedProvider(req.user.company_id);
