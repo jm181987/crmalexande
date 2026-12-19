@@ -7,6 +7,8 @@
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
 // in the CRM Zarko database.
 
+export const AREA_MIN_CONFIDENCE = 0.65;
+
 export const DEFAULT_AREA_RULES = [
   {area: 'Electrónicos', enabled: true, priority: 20, keywords: [
     'tv', 'televisor', 'televisores', 'smart tv', 'electronicos',
@@ -152,7 +154,6 @@ async function loadAreaRouting(companyId, queryFn) {
   const settings = await queryFn(
     'SELECT enabled,min_confidence FROM public.crm_agent_area_settings WHERE company_id=$1',
     [companyId]);
-  if (!settings.rows[0]?.enabled) return {enabled: false};
   const [rules, agents] = await Promise.all([
     queryFn(
       `SELECT area_name AS area,keywords,enabled,priority
@@ -169,8 +170,10 @@ async function loadAreaRouting(companyId, queryFn) {
         GROUP BY u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas`,
       [companyId])
   ]);
-  return {enabled: true,
-    minConfidence: Number(settings.rows[0].min_confidence) || 0.65,
+  return {enabled: settings.rows[0]?.enabled === true,
+    // Confirmed rule: >=65% passes to the corresponding responsible.
+    // A stale/configured DB value must never move this threshold.
+    minConfidence: AREA_MIN_CONFIDENCE,
     rules: rules.rows, agents: agents.rows};
 }
 
@@ -178,8 +181,7 @@ export async function routeConversationByArea(
   {companyId, conversationId, text = '', signal = null}, queryFn, preloaded = null) {
   try {
     const routing = preloaded || await loadAreaRouting(companyId, queryFn);
-    if (!routing.enabled) return {routed: false, reason: 'disabled'};
-    const minConfidence = routing.minConfidence;
+    const minConfidence = AREA_MIN_CONFIDENCE;
 
     const conv = await queryFn(
       `SELECT id,contact_id,assignee_id,assignment_area,assignment_source,
@@ -209,6 +211,38 @@ export async function routeConversationByArea(
       ? latestDecision
       : classifyConversation({text: context, rules: routing.rules, signal});
     const confident = decision && decision.confidence >= minConfidence;
+    const decisionReason = decision
+      ? (decision.matched?.length
+          ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
+          : 'Área ' + decision.area + ' · señal del bot')
+      : 'Sin área clara';
+
+    if (!routing.enabled) {
+      // Diagnosis must not vanish: the bot may calculate 92% while CRM
+      // automatic assignment is off. Record area/confidence/reason on an
+      // unassigned chat so owner/admin sees exactly why assignee is null.
+      if (!current.assignee_id || current.assignment_source === 'round_robin') {
+        const source = confident ? 'area_unassigned' : 'general_queue';
+        const reason = confident
+          ? decisionReason + ' · asignación automática desactivada'
+          : decisionReason + ' · asignación automática desactivada · cola general';
+        await queryFn(
+          `UPDATE conversations
+              SET assignee_id=NULL,assignment_area=$3,assignment_source=$4,
+                  assignment_reason=$5,assignment_confidence=$6,
+                  assignment_updated_at=now(),updated_at=now()
+            WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+          [conversationId, companyId, confident ? decision.area : null,
+           source, reason, decision?.confidence ?? null]);
+        if (current.assignment_area !== (confident ? decision.area : null) ||
+            current.assignee_id) {
+          await recordEvent(queryFn, companyId, conversationId, null,
+            confident ? decision.area : null, source, reason,
+            decision?.confidence ?? null);
+        }
+      }
+      return {routed: false, reason: 'disabled', decision};
+    }
 
     if (!confident) {
       // No confident area: general queue. Only undo an automatic round-robin
@@ -223,10 +257,10 @@ export async function routeConversationByArea(
                   assignment_updated_at=now(),updated_at=now()
             WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
           [conversationId, companyId,
-           'Sin área clara: cola general',
+           (decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general'),
            decision?.confidence ?? null]);
         await recordEvent(queryFn, companyId, conversationId, null, null,
-          'general_queue', 'Sin área clara: cola general',
+          'general_queue', decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general',
           decision?.confidence ?? null);
         return {routed: false, reason: 'general_queue', decision};
       }
@@ -238,7 +272,7 @@ export async function routeConversationByArea(
                   assignment_reason=$3,assignment_confidence=$4,
                   assignment_updated_at=now(),updated_at=now()
             WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
-          [conversationId, companyId, 'Sin área clara: cola general',
+          [conversationId, companyId, decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general',
            decision?.confidence ?? null]);
       }
       return {routed: false, reason: 'general_queue', decision};
@@ -282,11 +316,11 @@ export async function routeConversationByArea(
                 assignment_updated_at=now(),updated_at=now()
           WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
         [conversationId, companyId, decision.area,
-         reason + ' · sin agente en el área', clear, decision.confidence]);
+         reason + ' · sin agente activo con área ' + decision.area + ' cargada', clear, decision.confidence]);
       if (current.assignment_area !== decision.area || current.assignee_id) {
         await recordEvent(queryFn, companyId, conversationId, null,
           decision.area, 'area_unassigned',
-          reason + ' · sin agente en el área', decision.confidence);
+          reason + ' · sin agente activo con área ' + decision.area + ' cargada', decision.confidence);
       }
       return {routed: false, reason: 'no_agent', decision};
     }
@@ -342,14 +376,13 @@ export async function routeConversationsByArea(companyId, items, queryFn) {
     throw error;
   }
   const summary = {assigned: 0, general_queue: 0, no_agent: 0, skipped: 0};
-  if (!routing.enabled) { summary.skipped = unique.length; return summary; }
   for (const item of unique) {
     const result = await routeInboundByArea(
       {companyId, conversationId: item.conversationId,
        text: item.text || '', signal: item.signal || null}, queryFn, routing);
     if (result.routed) summary.assigned++;
     else if (result.reason === 'general_queue') summary.general_queue++;
-    else if (result.reason === 'no_agent') summary.no_agent++;
+    else if (result.reason === 'no_agent' || result.reason === 'disabled') summary.no_agent++;
     else summary.skipped++;
   }
   return summary;
@@ -358,7 +391,15 @@ export async function routeConversationsByArea(companyId, items, queryFn) {
 // Fire-and-forget wrapper for webhook paths: routing must never break
 // message ingestion for any provider.
 export function routeInboundByArea(args, queryFn, preloaded = null) {
-  return routeConversationByArea(args, queryFn, preloaded).catch(error => {
+  return routeConversationByArea(args, queryFn, preloaded).then(result => {
+    if (!result.routed && ['disabled', 'no_agent', 'sql_pending'].includes(result.reason)) {
+      console.warn('[agent-area] calculated but not assigned:', {
+        company_id: args.companyId, conversation_id: args.conversationId,
+        reason: result.reason, area: result.decision?.area || null,
+        confidence: result.decision?.confidence ?? null});
+    }
+    return result;
+  }).catch(error => {
     console.warn('[agent-area] routing skipped:', error?.code || error?.message);
     return {routed: false, reason: 'error'};
   });
@@ -378,13 +419,13 @@ export async function readAgentAreaConfig(companyId, queryFn) {
     ]);
     return {sql_ready: true,
       enabled: settings.rows[0]?.enabled === true,
-      min_confidence: Number(settings.rows[0]?.min_confidence) || 0.65,
+      min_confidence: AREA_MIN_CONFIDENCE,
       rules: rules.rows.length ? rules.rows : DEFAULT_AREA_RULES,
       rules_saved: rules.rows.length > 0,
       agents: agents.rows};
   } catch (error) {
     if (!missingSchema(error)) throw error;
-    return {sql_ready: false, enabled: false, min_confidence: 0.65,
+    return {sql_ready: false, enabled: false, min_confidence: AREA_MIN_CONFIDENCE,
       rules: DEFAULT_AREA_RULES, rules_saved: false, agents: []};
   }
 }
@@ -392,10 +433,8 @@ export async function readAgentAreaConfig(companyId, queryFn) {
 export function validateAgentAreaConfig(body) {
   if (!body || typeof body !== 'object') return {error: 'Invalid config'};
   const enabled = body.enabled === true;
-  const min = Number(body.min_confidence ?? 0.65);
-  if (!Number.isFinite(min) || min < 0.5 || min > 0.95) {
-    return {error: 'min_confidence must be between 0.5 and 0.95'};
-  }
+  // Fixed by product rule; ignore stale clients trying another threshold.
+  const min = AREA_MIN_CONFIDENCE;
   const rulesIn = Array.isArray(body.rules) ? body.rules : [];
   if (rulesIn.length > 30) return {error: 'Too many areas'};
   const seen = new Set(), rules = [];
@@ -435,6 +474,32 @@ export function validateAgentAreaConfig(body) {
   return {enabled, min_confidence: min, rules, agents};
 }
 
+
+// After enabling assignment or loading an agent's area, chats that were
+// already calculated but left queued must take their responsible without
+// waiting for another customer message or a manual history sync.
+export async function rerouteQueuedAreaConversations(companyId, queryFn) {
+  const queued = await queryFn(
+    `SELECT v.id,v.assignment_area,v.assignment_confidence,
+            (SELECT m.body FROM messages m
+              WHERE m.conversation_id=v.id AND m.direction='inbound'
+              ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS latest_body
+       FROM conversations v
+      WHERE v.company_id=$1 AND v.assignee_id IS NULL
+        AND v.assignment_manual=false
+        AND (v.assignment_source IS NULL OR
+             v.assignment_source IN ('general_queue','area_unassigned'))
+      ORDER BY v.updated_at DESC LIMIT 200`, [companyId]);
+  const items = queued.rows.map(row => ({
+    conversationId: row.id,
+    text: row.latest_body || '',
+    signal: row.assignment_area && Number(row.assignment_confidence) >= AREA_MIN_CONFIDENCE
+      ? {area: row.assignment_area, confidence: Number(row.assignment_confidence)}
+      : null
+  }));
+  return routeConversationsByArea(companyId, items, queryFn);
+}
+
 export async function saveAgentAreaConfig(companyId, config, queryFn) {
   await queryFn(
     `INSERT INTO public.crm_agent_area_settings(company_id,enabled,min_confidence)
@@ -442,7 +507,7 @@ export async function saveAgentAreaConfig(companyId, config, queryFn) {
      ON CONFLICT(company_id) DO UPDATE
        SET enabled=EXCLUDED.enabled,min_confidence=EXCLUDED.min_confidence,
            updated_at=now()`,
-    [companyId, config.enabled, config.min_confidence]);
+    [companyId, config.enabled, AREA_MIN_CONFIDENCE]);
   const keys = config.rules.map(r => areaKey(r.area));
   await queryFn(
     `DELETE FROM public.crm_agent_area_rules
@@ -468,7 +533,13 @@ export async function saveAgentAreaConfig(companyId, config, queryFn) {
         WHERE id=$1 AND company_id=$2 AND role='agent' AND is_active=true`,
       [agent.id, companyId, agent.area, agent.secondary_areas]);
   }
-  return readAgentAreaConfig(companyId, queryFn);
+  const saved = await readAgentAreaConfig(companyId, queryFn);
+  let routing = null, routingError = null;
+  if (config.enabled) {
+    try { routing = await rerouteQueuedAreaConversations(companyId, queryFn); }
+    catch (error) { routingError = error?.code || error?.message || 'routing_failed'; }
+  }
+  return {...saved, routing, ...(routingError ? {routing_error: routingError} : {})};
 }
 
 // Owner/manager configuration endpoints. Registered from server/index.js

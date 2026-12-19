@@ -27,8 +27,8 @@ ven sus conversaciones asignadas, como hasta ahora).
 - Si el bot KNJ manda señal de routing en el webhook
   (`routing: {area, confidence}`, o `area`/`department`/`intent`), se
   combina con las palabras clave.
-- Solo asigna si la confianza supera el mínimo configurado (65% por
-  defecto). Entre agentes del área: primero área principal, después
+- Solo asigna si la coincidencia es **65% o más** (`>= 0.65`, fijo en
+  todas las rutas: vivo, señal del bot, importado y reclasificación). Entre agentes del área: primero área principal, después
   secundaria; gana el de menos conversaciones abiertas.
 - Queda registrado el motivo (área, palabras detectadas, confianza) en la
   conversación y en `crm_assignment_events`; el agente asignado recibe el
@@ -53,8 +53,13 @@ ven sus conversaciones asignadas, como hasta ahora).
 - Sin confianza suficiente: **cola general** (sin responsable). Nunca
   asigna al azar. Si el round robin ya había elegido a alguien, esa
   elección automática se deshace y queda en cola general.
-- Área clara pero sin agente en esa área: queda en cola general con el
-  área y el motivo visibles para que un manager la tome o reasigne.
+- Área clara pero sin agente activo con esa área cargada: queda en
+  **cola del área** (ej. «Cola Electrónicos · 92% · sin agente en el
+  área»), con confianza y motivo guardados. Al activar la asignación o
+  cargar el agente y guardar áreas, los chats en cola se reasignan solos.
+- Si la asignación automática está desactivada, el cálculo igual queda
+  registrado con área, confianza y motivo «asignación automática
+  desactivada»; no se pierde en silencio.
 - **La asignación manual siempre manda**: si un manager asigna a mano,
   el routing automático no vuelve a tocar esa conversación. Desasignar a
   mano la devuelve a la cola general y el bot puede volver a clasificarla.

@@ -323,7 +323,11 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   // assign the responsible agent (or general queue). History import routes
   // once per conversation in batch after storing, below. Never blocks
   // ingestion and never overrides a manual assignment.
-  if (stored && touchNow && event.direction === 'inbound') {
+  // Duplicate webhook deliveries also retry routing while unassigned:
+  // if the first delivery arrived before areas/agents were configured,
+  // a retry must assign instead of calculating and dropping the decision.
+  if (touchNow && event.direction === 'inbound' &&
+      (stored || !identity.assignee_id)) {
     await routeInboundByArea({companyId, conversationId: identity.conversation_id,
       text: event.body, signal: event.routing || null}, queryFn);
   }
