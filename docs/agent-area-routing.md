@@ -75,3 +75,5 @@ Todo está filtrado por `company_id`: reglas, agentes y áreas son de cada
 empresa; un admin no puede cargar áreas a usuarios de otra empresa ni a
 owners/managers por este endpoint. No agrega polling nuevo: el badge viaja
 en la lista incremental existente de Conversaciones.
+
+- Si la señal confiada nombra un sector que la empresa aún no tiene (ej. TV → Electrónicos), el área se crea automáticamente como seleccionable y se asigna su responsable; sin agente en el área queda en cola del área/general. El bot confirma la derivación y nunca niega la transferencia automática.
