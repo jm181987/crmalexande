@@ -36,6 +36,19 @@ export const decryptKnjproValue = s => {
 };
 
 export const knjproGloballyEnabled = () => process.env.KNJPRO_ENABLED === 'true';
+// Self-heal the bot's active-areas directory: areas created/loaded in
+// Zarko after the last Configurar áreas / KNJ config save never reached
+// the bot, so it had an empty list and emitted no routing at all.
+// Throttled per company, fire-and-forget, never blocks ingestion.
+const routingSyncAt = new Map();
+export function maybeSyncRoutingAreas(companyId, queryFn) {
+  const now = Date.now();
+  if (now - (routingSyncAt.get(companyId) || 0) < 10 * 60 * 1000) return;
+  routingSyncAt.set(companyId, now);
+  import('./knj-routing-sync.js')
+    .then(m => m.syncRoutingAgentsToKnj(companyId, queryFn))
+    .catch(() => {});
+}
 const missingTableOrColumn = e => e?.code === '42P01' || e?.code === '42703';
 
 function rowConfig(c) {
@@ -330,6 +343,7 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   const aiOutbound = event.direction === 'outbound' &&
     ['bot', 'ai', 'followup'].includes(event.origin);
   let routing = null;
+  if (touchNow) maybeSyncRoutingAreas(companyId, queryFn);
   if (touchNow && (event.direction === 'inbound' || aiOutbound) &&
       (stored || !identity.assignee_id)) {
     // The attending AI manages the assignment event end to end: inbound
