@@ -1,5 +1,6 @@
 import {Router} from 'express';
 import {query} from './db.js';
+import {guardOutboundBotText} from './agent-areas.js';
 
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const allowed=role=>role==='owner'||role==='manager'||role==='agent';
@@ -55,7 +56,15 @@ export function registerAiReceptionRoutes(app,auth){
    if(!response.ok){console.warn('AI provider response status',response.status);return res.status(502).json({error:'AI provider request failed'})}
    const data=await response.json();const draft=String(data.choices?.[0]?.message?.content||'').trim().slice(0,3000);
    if(!draft)return res.status(502).json({error:'AI provider returned no response'});
-   res.json({draft,mode,requires_human_review:true});
+   // Hard area rule on AI text too: a draft deriving to an area that
+   // is not active/created for this company (e.g. Cosméticos in
+   // Barão) is sanitized before it can reach the client; a draft that
+   // is only that derivation is blocked, never returned as sendable.
+   const guarded=await guardOutboundBotText(req.user.company_id,draft,query);
+   res.json({draft:guarded.text||'',mode,requires_human_review:true,
+     ...(guarded.ok?{}:{area_transfer_blocked:guarded.blocked,
+       rejected_area:guarded.rejected_area,
+       rejected_reason:guarded.rejected_reason})});
   }catch(err){console.warn('AI draft unavailable',err.name);res.status(502).json({error:'AI provider unavailable or timed out'})}
   finally{clearTimeout(timeout)}
  }));

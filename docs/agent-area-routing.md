@@ -123,3 +123,25 @@ en la lista incremental existente de Conversaciones.
   cargada. Al reasignar, el nuevo responsable recibe el modal de
   asignación y el bot lo nombra con su área («Te derivo con Ana, de
   Bazar…»); solo el asignado (y owner/admin) ve el chat.
+- Texto saliente del bot/IA: antes de enviar, el CRM valida toda
+  derivación («te derivo/paso/transfiero a X», «va a pasar al área X»,
+  «sector de X», «X se encargará…», es/pt/en) contra las áreas activas
+  creadas por el usuario en esa empresa (`validateOutboundAreaTransfer`
+  / `guardOutboundBotText` en `server/agent-areas.js`). Si X no existe
+  o está inactiva (ej. Cosméticos en Barão), la derivación se sanitiza
+  del texto o se bloquea el envío si no queda nada más; nunca se
+  nombra ese área como destino, no se crea, no se asigna y no hay
+  modal falso: el chat queda en cola general con el motivo interno
+  «área no registrada/inactiva: X · cola general» (una asignación
+  manual previa se mantiene, con el motivo registrado). El aviso de
+  derivación que nombra agente+área solo sale con área válida y
+  responsable real asignado; si el bot nombró un área inválida y el
+  ruteo asignó un área válida ≥65%, el aviso corrige nombrando al
+  responsable real de esa área. Mencionar la categoría de producto
+  («tenemos cosméticos en oferta») no es una derivación y no se toca.
+  Con Cosméticos creada y activa en la empresa, deriva normalmente;
+  Bazar/Electrónicos siguen igual. Nota de arquitectura: la respuesta
+  que el proveedor (KNJ/BuilderBot/Evolution) ya envió llega al CRM
+  por webhook después del envío; el CRM no la repite ni la confirma,
+  y todo texto que el CRM mismo envía (aviso de derivación en los tres
+  canales, borradores IA) pasa por esta validación antes de salir.
