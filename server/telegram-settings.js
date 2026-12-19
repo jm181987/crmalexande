@@ -133,6 +133,7 @@ export function createTelegramNotifier({queryFn=defaultQuery,fetchFn=globalThis.
   const guard=async(req,res,next)=>{
    try{
     if(req.user.role==='owner'&&!req.user.support_mode)return next();
+    if(req.actionPermissions?.['settings.credentials']===true)return next();
     if(await isPlatformAdmin(req.user.id)){req.telegramGlobalAdmin=true;return next()}
     return res.sendStatus(403);
    }catch(e){return next(e)}

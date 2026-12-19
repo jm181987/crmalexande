@@ -36,7 +36,7 @@ import {registerConversationAvatar} from './conversation-avatar.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
 import {reactivateConversation,startAiReactivationScheduler} from './ai-reactivation.js';
-import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest} from './user-permissions.js';
+import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest,ACTION_PERMISSION_GROUPS,ACTION_PERMISSIONS,defaultPermissionsForRole,defaultActionPermissions,actionPermissionForRequest,validateActionPermissions,ensureUserPermissionSchema,loadUserPermissions} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
 import {syncContactOpportunitySafe,backfillContactOpportunitiesSafe} from './contact-opportunity-sync.js';
@@ -93,7 +93,7 @@ const auth=asyncRoute(async(req,res,next)=>{
  catch(err){return res.status(401).json({error:err.name==='TokenExpiredError'?'Session expired':'Invalid session',code:err.name==='TokenExpiredError'?'SESSION_EXPIRED':'INVALID_SESSION'});}
  // Read-only auth cache: polling ticks reuse the resolved user/tool/module
  // checks for 15 s instead of 2-3 DB queries per tick. Writes bypass it.
- const authCacheKey=(req.method==='GET'||req.method==='HEAD')?createHash('sha256').update(token).digest('hex').slice(0,24)+':'+req.path.split('/').slice(0,3).join('/'):null;
+ const authCacheKey=(req.method==='GET'||req.method==='HEAD')&&!actionPermissionForRequest(req.method,req.path,req.body)?createHash('sha256').update(token).digest('hex').slice(0,24)+':'+req.path.split('/').slice(0,3).join('/')+':'+(moduleKeyForPath(req.path,req.method)||'-'):null;
  if(authCacheKey){const cached=authReadCache.get(authCacheKey);if(cached){req.user={...cached};tenantContext.enterWith({companyId:req.user.company_id});return next()}}
  // Database failures must not be reported as invalid credentials.
  const r=process.env.TENANT_RLS_ENABLED==='true'?await query('SELECT * FROM public.crm_auth_user_by_id($1)',[data.sub]):await query('SELECT id,company_id,name,email,role FROM users WHERE id=$1 AND is_active=true',[data.sub]);
@@ -119,26 +119,31 @@ const auth=asyncRoute(async(req,res,next)=>{
   const access=await query('SELECT enabled FROM public.crm_company_tools WHERE company_id=$1 AND tool_key=$2',[req.user.company_id,tool]);
   if(access.rowCount&&!access.rows[0].enabled)return res.status(403).json({error:'Tool disabled for this company',code:'TOOL_DISABLED',tool});
  }
- // Per-user permissions: deny unauthorized module access at the API boundary.
+ // Per-user permissions: deny unauthorized module/action access at the
+ // API boundary. No configured rows (agent created after the one-time
+ // backfill, e.g. Barão) must not lock a company member out of his own
+ // chats: role defaults apply. Configured rows win exactly as saved.
  const moduleKey=moduleKeyForPath(req.path,req.method);
- if(moduleKey&&req.user.role!=='owner'){
-  const action=actionForRequest(req.method,req.path);
-  if(action){
-   // No configured rows (agent created after the one-time backfill, e.g.
-   // Barão) must not lock a company member out of his own chats: role
-   // defaults apply. Configured rows win exactly as saved.
-   let permissionRows=[];
-   try{permissionRows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
-   const {permissions}=resolvePermissions(req.user.role,permissionRows);
-   if(!permissionAllows(permissions,moduleKey,action))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action});
-  }
+ const actionKey=actionPermissionForRequest(req.method,req.path,req.body);
+ if(req.user.role==='owner'){
+  req.actionPermissions=defaultActionPermissions('owner');
+ }else if(moduleKey||actionKey||req.path==='/api/auth/me'||req.path==='/api/me/permissions'||(req.method==='GET'&&req.path==='/api/users')){
+  const loaded=await loadUserPermissions(query,req.user);
+  req.permissions=loaded.permissions;req.actionPermissions=loaded.actions;req.actionConfiguredKeys=loaded.configuredKeys;
+  const action=moduleKey?actionForRequest(req.method,req.path):null;
+  if(moduleKey&&action&&!permissionAllows(loaded.permissions,moduleKey,action))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action});
+  if(actionKey&&loaded.actions[actionKey]!==true)return res.status(403).json({error:'Sin permiso para esta acción ('+actionKey+')',code:'USER_ACTION_PERMISSION_DENIED',permission:actionKey});
  }
  if(authCacheKey)authReadCache.set(authCacheKey,req.user);
  tenantContext.enterWith({companyId:req.user.company_id});next();
 });
 const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'?next():res.status(403).json({error:'Forbidden'});
+// Historical manager/owner route guards, opened only by an explicit
+// granular grant (auth already verified the action permission).
+const managerOrAction=key=>(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'||req.actionPermissions?.[key]===true?next():res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:key});
+const ownerOrAction=key=>(req,res,next)=>req.user.role==='owner'||req.actionPermissions?.[key]===true?next():res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:key});
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.status(403).json({error:'Forbidden'});
-registerAgentAreaRoutes(app,{auth,manager,query,asyncRoute});
+registerAgentAreaRoutes(app,{auth,manager:managerOrAction('settings.areas'),query,asyncRoute});
 registerHumanTakeoverRoutes(app,{auth,query,asyncRoute,
  onRelease:req=>reactivateConversation({companyId:req.user.company_id,conversationId:req.params.id,user:req.user,trigger:'manual',force:true},query)});
 // Worker is disabled by default. Configure a private scheduler with a long bearer secret.
@@ -175,7 +180,7 @@ const platformAdmin=asyncRoute(async(req,res,next)=>{
 app.use('/api',(req,res,next)=>{
  const p=req.path.replace(/\/+$/,'').toLowerCase();
  const read=['GET','HEAD'].includes(req.method);
- if(!read&&p==='/whatsapp-provider')return auth(req,res,()=>req.user.role==='owner'?next():platformAdmin(req,res,next));
+ if(!read&&p==='/whatsapp-provider')return auth(req,res,()=>req.user.role==='owner'||req.actionPermissions?.['settings.bots']===true?next():platformAdmin(req,res,next));
  const protectedPath=/^\/(settings\/(sendgrid|telegram)(\/|$)|builderbot\/(settings|test|webhook-token|assistant|blacklist|webhook-events)(\/|$))/.test(p)
  || (/^\/evolution\//.test(p) && !(/^\/evolution\/instances(?:\/[^/]+\/(?:status|connect))?$/.test(p)&&read))
  || (!read && /^\/ai\/settings(\/|$)/.test(p));
@@ -183,7 +188,7 @@ app.use('/api',(req,res,next)=>{
  // Company technical configuration belongs to the company's owner/manager
  // (route guards stay stricter for secrets); a verified global admin also
  // passes. Agents never do.
- return auth(req,res,()=>['owner','manager'].includes(req.user.role)?next():platformAdmin(req,res,next));
+ return auth(req,res,()=>['owner','manager'].includes(req.user.role)||req.actionPermissions?.['settings.integrations']===true||req.actionPermissions?.['settings.credentials']===true?next():platformAdmin(req,res,next));
 });
 const PROTECTED_PLATFORM_EMAILS=new Set(['jorgitom18@gmail.com','admin@alexandre.com']);
 const isProtectedAccount=email=>PROTECTED_PLATFORM_EMAILS.has(String(email||'').trim().toLowerCase());
@@ -415,7 +420,7 @@ app.get('/api/platform/me',auth,asyncRoute(async(req,res)=>{
 app.get('/api/auth/me',auth,asyncRoute(async(req,res)=>{
  const company=await pool.query('SELECT id,name FROM public.companies WHERE id=$1',[req.user.company_id]);
  if(!company.rowCount)return res.status(403).json({error:'Empresa no disponible'});
- res.json({user:{...req.user,company_name:company.rows[0].name}});
+ res.json({user:{...req.user,company_name:company.rows[0].name},permissions:req.permissions||null,action_permissions:req.actionPermissions||defaultActionPermissions(req.user.role)});
 }));
 app.get('/api/dashboard',auth,asyncRoute(async(req,res)=>{
  const u=req.user,scope=ownerSql(u),q=p(u);
@@ -633,7 +638,7 @@ app.get('/api/company',auth,asyncRoute(async(req,res)=>{
  if(!r.rowCount)return res.status(404).json({error:'Company not found'});
  res.json(r.rows[0]);
 }));
-app.patch('/api/company',auth,owner,asyncRoute(async(req,res)=>{
+app.patch('/api/company',auth,ownerOrAction('settings.company'),asyncRoute(async(req,res)=>{
  const {name}=req.body||{};
  if(typeof name!=='string'||!name.trim()||name.trim().length>120)return res.status(400).json({error:'Invalid company name'});
  const r=await query('UPDATE companies SET name=$2 WHERE id=$1 RETURNING id,name,created_at',[req.user.company_id,name.trim()]);
@@ -642,23 +647,25 @@ app.patch('/api/company',auth,owner,asyncRoute(async(req,res)=>{
 const permissionModules=PERMISSION_MODULES;
 const permissionActions=['view','create','edit','delete'];
 app.get('/api/me/permissions',auth,asyncRoute(async(req,res)=>{
- let rows=[];
- try{rows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
- const {permissions,configured}=resolvePermissions(req.user.role,rows);
- res.json({permissions,configured,role:req.user.role});
+ const loaded=await loadUserPermissions(query,req.user);
+ res.json({permissions:loaded.permissions,configured:loaded.configured,action_permissions:loaded.actions,action_configured:loaded.actionsConfigured,role:req.user.role});
 }));
 app.get('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
- const u=await query('SELECT role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
+ const u=await query('SELECT id,name,email,role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
  if(!u.rowCount)return res.sendStatus(404);
- let rows=[];try{rows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.params.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
  // Unconfigured user: the editor must show the role defaults he actually
  // has, not an empty matrix that saving would turn into a full lockout.
- const {permissions,configured}=resolvePermissions(u.rows[0].role,rows);
- res.json({role:u.rows[0].role,permissions,configured});
+ const loaded=await loadUserPermissions(query,{id:req.params.id,company_id:req.user.company_id,role:u.rows[0].role});
+ const presets=Object.fromEntries(['owner','manager','agent'].map(role=>{const modules=defaultPermissionsForRole(role);return [role,{permissions:modules,action_permissions:defaultActionPermissions(role,modules)}]}));
+ let lastChange=null;
+ try{const audit=await query("SELECT a.created_at,a.details,u2.name AS actor_name FROM public.audit_logs a LEFT JOIN users u2 ON u2.id=a.user_id WHERE a.company_id=$1 AND a.action='user_permissions_updated' AND a.entity_id=$2 ORDER BY a.created_at DESC LIMIT 1",[req.user.company_id,req.params.id]);lastChange=audit.rows[0]||null}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ res.json({user:u.rows[0],role:u.rows[0].role,permissions:loaded.permissions,configured:loaded.configured,action_permissions:loaded.actions,action_configured:loaded.actionsConfigured,catalog:ACTION_PERMISSION_GROUPS,presets,last_change:lastChange});
 }));
 app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
- const u=await query('SELECT role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
+ const u=await query('SELECT id,name,email,role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
  if(!u.rowCount)return res.sendStatus(404);
+ // An owner can never be restricted: the only owner cannot lock himself
+ // (or the company) out of permission management.
  if(u.rows[0].role==='owner')return res.status(403).json({error:'Los permisos de Owner no se pueden restringir'});
  const permissions=req.body?.permissions;
  if(!permissions||typeof permissions!=='object'||Array.isArray(permissions)||Object.keys(permissions).length!==permissionModules.length||Object.keys(permissions).some(k=>!permissionModules.includes(k)))return res.status(400).json({error:'Matriz de permisos incompleta'});
@@ -666,6 +673,16 @@ app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
   const v=permissions[key];
   if(!v||permissionActions.some(a=>typeof v[a]!=='boolean')||permissionActions.some(a=>a!=='view'&&v[a]&&!v.view))return res.status(400).json({error:'Permisos inválidos en '+key});
  }
+ const actionPermissions=req.body?.action_permissions;
+ if(actionPermissions!==undefined){
+  const invalid=validateActionPermissions(actionPermissions,permissions);
+  if(invalid)return res.status(400).json({error:invalid});
+ }
+ const before=await loadUserPermissions(query,{id:req.params.id,company_id:req.user.company_id,role:u.rows[0].role});
+ const schemaReady=await ensureUserPermissionSchema(query);
+ if(actionPermissions!==undefined&&!schemaReady)return res.status(503).json({error:'Falta aplicar scripts/user-action-permissions.sql en la base del CRM Zarko antes de guardar permisos de acción',code:'USER_ACTION_PERMISSIONS_SQL_PENDING'});
+ const changedModules=permissionModules.filter(k=>permissionActions.some(a=>before.permissions[k]?.[a]!==permissions[k][a]));
+ const changedActions=actionPermissions===undefined?[]:ACTION_PERMISSIONS.filter(k=>before.actions[k]!==actionPermissions[k]);
  const client=await pool.connect();
  try{
   await client.query('BEGIN');
@@ -674,25 +691,37 @@ app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
    const v=permissions[key];
    await client.query('INSERT INTO public.crm_user_module_permissions(company_id,user_id,module_key,can_view,can_create,can_edit,can_delete) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(company_id,user_id,module_key) DO UPDATE SET can_view=EXCLUDED.can_view,can_create=EXCLUDED.can_create,can_edit=EXCLUDED.can_edit,can_delete=EXCLUDED.can_delete',[req.user.company_id,req.params.id,key,v.view,v.create,v.edit,v.delete]);
   }
+  if(actionPermissions!==undefined){
+   for(const key of ACTION_PERMISSIONS){
+    await client.query('INSERT INTO public.crm_user_action_permissions(company_id,user_id,permission_key,allowed,updated_at) VALUES($1,$2,$3,$4,now()) ON CONFLICT(company_id,user_id,permission_key) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=now()',[req.user.company_id,req.params.id,key,actionPermissions[key]]);
+   }
+  }
+  if(schemaReady){
+   await client.query("INSERT INTO public.audit_logs(company_id,user_id,action,entity_type,entity_id,details) VALUES($1,$2,'user_permissions_updated','user',$3,$4)",[req.user.company_id,req.user.id,req.params.id,JSON.stringify({target_email:u.rows[0].email,target_role:u.rows[0].role,support_mode:req.user.support_mode===true,changed_modules:changedModules,changed_actions:changedActions})]);
+  }
   await client.query('COMMIT');
  }catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
- res.json({saved:true});
+ authReadCache.clear();
+ res.json({saved:true,permissions,action_permissions:actionPermissions??before.actions,changed_modules:changedModules,changed_actions:changedActions});
 }));
-app.get('/api/users',auth,asyncRoute(async(req,res)=>{try{const r=await query('SELECT id,name,email,role,agent_area,agent_secondary_areas FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);return res.json(r.rows)}catch(e){if(e?.code!=='42703')throw e;const r=await query('SELECT id,name,email,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);res.json(r.rows)}}));
-app.post('/api/users',auth,owner,asyncRoute(async(req,res)=>{
+app.get('/api/users',auth,asyncRoute(async(req,res)=>{if(req.user.role==='agent'&&req.actionPermissions?.['settings.users']!==true&&req.actionPermissions?.['settings.bots']!==true)return res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:'settings.users'});try{const r=await query('SELECT id,name,email,role,agent_area,agent_secondary_areas FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);return res.json(r.rows)}catch(e){if(e?.code!=='42703')throw e;const r=await query('SELECT id,name,email,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);res.json(r.rows)}}));
+app.post('/api/users',auth,ownerOrAction('settings.users'),asyncRoute(async(req,res)=>{
  const {name,email,password,role='agent',agent_area,agent_secondary_areas}=req.body||{};
  if(!valid(name)||name.trim().length>120)return res.status(400).json({error:'Ingresá un nombre válido (máximo 120 caracteres)'});
  if(!valid(email)||email.trim().length>254||!isValidUserEmail(email))return res.status(400).json({error:'Ingresá un correo electrónico válido'});
  if(typeof password!=='string'||password.length<12)return res.status(400).json({error:'La contraseña debe tener al menos 12 caracteres'});
  if(!['owner','manager','agent'].includes(role))return res.status(400).json({error:'Seleccioná un rol válido: usuario, manager u owner'});
+ if(req.user.role!=='owner'&&role==='owner')return res.status(403).json({error:'Solo un owner puede crear otro owner'});
  let r;try{r=await query('INSERT INTO users(company_id,name,email,password_hash,role,agent_area,agent_secondary_areas) VALUES($1,$2,lower($3),$4,$5,$6,$7) RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role,role==='agent'?cleanAreaName(agent_area):null,role==='agent'?cleanAreaList(agent_secondary_areas):[]])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});r=await query('INSERT INTO users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role])}await seedDefaultPermissions(query,req.user.company_id,r.rows[0].id,role);void notifyTelegram(req.user.company_id,'security_access','Usuario creado: '+r.rows[0].name+' ('+r.rows[0].email+') · Rol: '+r.rows[0].role);res.status(201).json(r.rows[0]);
 }));
-app.patch('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
+app.patch('/api/users/:id',auth,ownerOrAction('settings.users'),asyncRoute(async(req,res)=>{
  const {name,email,role,password,agent_area,agent_secondary_areas}=req.body||{};
  if((name!==undefined&&(!valid(name)||name.length>120))||(email!==undefined&&(!valid(email)||email.length>254))||(role!==undefined&&!['owner','manager','agent'].includes(role))||(password!==undefined&&(typeof password!=='string'||password.length<12)))return res.status(400).json({error:'Datos inválidos; contraseña mínima de 12 caracteres'});
  const current=await query('SELECT id,role,email FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
  if(current.rowCount&&isProtectedAccount(current.rows[0].email))return res.status(403).json({error:'La cuenta principal está protegida contra modificaciones'});
  if(!current.rowCount)return res.sendStatus(404);
+ if(req.user.role!=='owner'&&(current.rows[0].role==='owner'||role==='owner'))return res.status(403).json({error:'Solo un owner puede crear o modificar owners'});
+ if(req.params.id===String(req.user.id)&&role&&role!==current.rows[0].role)return res.status(409).json({error:'No podés cambiar tu propio rol'});
  if(current.rows[0].role==='owner'&&role&&role!=='owner'){
   const count=await query("SELECT count(*)::int AS n FROM users WHERE company_id=$1 AND role='owner' AND is_active=true",[req.user.company_id]);
   if(count.rows[0].n<=1)return res.status(409).json({error:'No se puede quitar el último owner'});
@@ -702,7 +731,7 @@ app.patch('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
  let x;const finalRole=role||current.rows[0].role;try{x=await query('UPDATE users SET name=COALESCE($3,name),email=COALESCE(lower($4),email),role=COALESCE($5,role),password_hash=COALESCE($6,password_hash),agent_area=CASE WHEN $8 THEN $7 ELSE agent_area END,agent_secondary_areas=CASE WHEN $10 THEN $9 ELSE agent_secondary_areas END WHERE id=$1 AND company_id=$2 AND is_active=true RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.params.id,req.user.company_id,name?.trim()||null,email?.trim()||null,role||null,hash,finalRole==='agent'?cleanAreaName(agent_area):null,agent_area!==undefined||finalRole!=='agent',finalRole==='agent'?cleanAreaList(agent_secondary_areas):[],agent_secondary_areas!==undefined||finalRole!=='agent'])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});x=await query('UPDATE users SET name=COALESCE($3,name),email=COALESCE(lower($4),email),role=COALESCE($5,role),password_hash=COALESCE($6,password_hash) WHERE id=$1 AND company_id=$2 AND is_active=true RETURNING id,name,email,role',[req.params.id,req.user.company_id,name?.trim()||null,email?.trim()||null,role||null,hash])}
  void notifyTelegram(req.user.company_id,'security_access','Usuario modificado: '+x.rows[0].name+' ('+x.rows[0].email+') · Rol: '+x.rows[0].role);res.json(x.rows[0]);
 }));
-app.delete('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
+app.delete('/api/users/:id',auth,ownerOrAction('settings.users'),asyncRoute(async(req,res)=>{
  if(req.params.id===String(req.user.id))return res.status(409).json({error:'No podés desactivar tu propia cuenta'});
  const protectedTarget=await query('SELECT email FROM users WHERE id=$1 AND company_id=$2',[req.params.id,req.user.company_id]);
  if(protectedTarget.rowCount&&isProtectedAccount(protectedTarget.rows[0].email))return res.status(403).json({error:'La cuenta principal no puede eliminarse ni desactivarse'});
@@ -715,12 +744,12 @@ app.delete('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
 app.get('/api/smart-lists',auth,asyncRoute(async(req,res)=>{
  const r=await query('SELECT id,name,filters,created_at FROM crm_smart_lists WHERE company_id=$1 ORDER BY name',[req.user.company_id]);res.json(r.rows);
 }));
-app.post('/api/smart-lists',auth,manager,asyncRoute(async(req,res)=>{
+app.post('/api/smart-lists',auth,managerOrAction('contacts.lists_manage'),asyncRoute(async(req,res)=>{
  const name=String(req.body?.name||'').trim(),filters=req.body?.filters;
  if(!name||name.length>100||!filters||typeof filters!=='object'||Array.isArray(filters)||Object.keys(filters).some(k=>!['tag','source'].includes(k))||Object.values(filters).some(v=>typeof v!=='string'||v.length>100))return res.status(400).json({error:'Invalid smart list'});
  const r=await query('INSERT INTO crm_smart_lists(company_id,name,filters,created_by) VALUES($1,$2,$3,$4) RETURNING id,name,filters',[req.user.company_id,name,JSON.stringify(filters),req.user.id]);res.status(201).json(r.rows[0]);
 }));
-app.delete('/api/smart-lists/:id',auth,manager,asyncRoute(async(req,res)=>{
+app.delete('/api/smart-lists/:id',auth,managerOrAction('contacts.lists_manage'),asyncRoute(async(req,res)=>{
  const r=await query('DELETE FROM crm_smart_lists WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!r.rowCount)return res.sendStatus(404);res.json({ok:true});
 }));
 app.get('/api/contacts',auth,asyncRoute(async(req,res)=>{
@@ -742,13 +771,14 @@ app.post('/api/contacts',auth,asyncRoute(async(req,res)=>{
 // Owner-only permanent deletion: remove only rows belonging to this contact in one transaction.
 // Unknown foreign-key dependencies are never bypassed; PostgreSQL rolls back all changes.
 app.delete('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{
- if(req.user.role!=='owner')return res.status(403).json({error:'Owner access required'});
+ // contacts.delete verified in auth; an agent only deletes his own or
+ // chat-assigned contacts, manager/owner any contact in the company.
  if(!validUuid(req.params.id))return res.status(400).json({error:'Invalid contact ID'});
  const db=await pool.connect();
  try{
   await db.query('BEGIN');
   await db.query("SELECT set_config('app.company_id',$1,true)",[req.user.company_id]);
-  const contact=await db.query('SELECT id FROM public.contacts WHERE id=$1 AND company_id=$2 FOR UPDATE',[req.params.id,req.user.company_id]);
+  const contact=await db.query('SELECT id FROM public.contacts WHERE id=$1 AND company_id=$2'+contactScope(req.user,'',3)+' FOR UPDATE',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);
   if(!contact.rowCount){await db.query('ROLLBACK');return res.status(404).json({error:'Contact not found'})}
   const id=req.params.id,company=req.user.company_id;
   // Remove message/media dependents through their conversation FK, without touching other contacts.
@@ -784,9 +814,10 @@ app.delete('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{
  }finally{db.release()}
 }));
 app.delete('/api/conversations/:id',auth,asyncRoute(async(req,res)=>{
- if(req.user.role!=='owner')return res.status(403).json({error:'Owner access required'});
+ // conversations.delete verified in auth; an agent only deletes chats
+ // assigned to him.
  if(!validUuid(req.params.id))return res.status(400).json({error:'Invalid conversation ID'});
- try{const r=await query('DELETE FROM conversations WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!r.rowCount)return res.status(404).json({error:'Conversation not found'});res.json({ok:true,id:r.rows[0].id})}
+ try{const r=await query('DELETE FROM conversations WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'assignee_id',3)+' RETURNING id',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);if(!r.rowCount)return res.status(404).json({error:'Conversation not found'});res.json({ok:true,id:r.rows[0].id})}
  catch(e){if(e.code==='23503')return res.status(409).json({error:'Conversation has linked records that prevent deletion.'});throw e}
 }));
 app.patch('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{
@@ -805,7 +836,7 @@ app.get('/api/pipelines',auth,asyncRoute(async(req,res)=>{
  const a=await query('SELECT * FROM pipelines WHERE company_id=$1 ORDER BY created_at',[req.user.company_id]);
  const b=await query('SELECT s.* FROM stages s JOIN pipelines p ON p.id=s.pipeline_id WHERE p.company_id=$1 ORDER BY s.position',[req.user.company_id]);res.json({pipelines:a.rows,stages:b.rows});
 }));
-app.post('/api/pipelines',auth,manager,asyncRoute(async(req,res)=>{
+app.post('/api/pipelines',auth,managerOrAction('opportunities.pipelines_manage'),asyncRoute(async(req,res)=>{
  if(!valid(req.body.name))return res.status(400).json({error:'Name required'});
  const r=await query('INSERT INTO pipelines(company_id,name) VALUES($1,$2) RETURNING *',[req.user.company_id,req.body.name.trim()]);
  for(const [i,stage] of DEFAULT_STAGES.entries())
@@ -813,7 +844,7 @@ app.post('/api/pipelines',auth,manager,asyncRoute(async(req,res)=>{
  res.status(201).json(r.rows[0]);
 }));
 // Tenant-scoped stage customization; status determines reporting semantics.
-app.post('/api/pipelines/:pipelineId/stages',auth,manager,asyncRoute(async(req,res)=>{
+app.post('/api/pipelines/:pipelineId/stages',auth,managerOrAction('opportunities.pipelines_manage'),asyncRoute(async(req,res)=>{
  const name=String(req.body?.name||'').trim(),status=req.body?.status||'open';
  if(!name||name.length>100||!['open','won','lost','abandoned'].includes(status))return res.status(400).json({error:'Invalid stage'});
  const p=await query('SELECT id FROM pipelines WHERE id=$1 AND company_id=$2',[req.params.pipelineId,req.user.company_id]);
@@ -821,7 +852,7 @@ app.post('/api/pipelines/:pipelineId/stages',auth,manager,asyncRoute(async(req,r
  const r=await query('INSERT INTO stages(pipeline_id,name,position,status) VALUES($1,$2,(SELECT COALESCE(MAX(position),-1)+1 FROM stages WHERE pipeline_id=$1),$3) RETURNING *',[req.params.pipelineId,name,status]);
  res.status(201).json(r.rows[0]);
 }));
-app.patch('/api/pipelines/:pipelineId/stages/:stageId',auth,manager,asyncRoute(async(req,res)=>{
+app.patch('/api/pipelines/:pipelineId/stages/:stageId',auth,managerOrAction('opportunities.pipelines_manage'),asyncRoute(async(req,res)=>{
  const name=String(req.body?.name||'').trim();
  if(!name||name.length>100)return res.status(400).json({error:'Invalid stage name'});
  const r=await query('UPDATE stages s SET name=$4 FROM pipelines p WHERE s.id=$1 AND s.pipeline_id=$2 AND p.id=s.pipeline_id AND p.company_id=$3 RETURNING s.*',[req.params.stageId,req.params.pipelineId,req.user.company_id,name]);
@@ -834,7 +865,7 @@ app.patch('/api/pipelines/:pipelineId/stages/:stageId',auth,manager,asyncRoute(a
 app.get('/api/opportunities/followup-settings',auth,asyncRoute(async(req,res)=>{
  res.json(await getFollowupSettings(req.user.company_id,query));
 }));
-app.put('/api/opportunities/followup-settings',auth,manager,asyncRoute(async(req,res)=>{
+app.put('/api/opportunities/followup-settings',auth,managerOrAction('automation.followup_settings'),asyncRoute(async(req,res)=>{
  const days=Number(req.body?.days),enabled=req.body?.enabled;
  if(!Number.isInteger(days)||days<1||days>30||typeof enabled!=='boolean')return res.status(400).json({error:'Invalid follow-up settings'});
  try{res.json(await saveFollowupSettings(req.user.company_id,{days,enabled},query))}
@@ -917,7 +948,7 @@ app.get('/api/round-robin',auth,manager,asyncRoute(async(req,res)=>{
  const r=await query('SELECT enabled,last_assignee_id,updated_at FROM crm_round_robin_settings WHERE company_id=$1',[req.user.company_id]);
  res.json(r.rows[0]||{enabled:false,last_assignee_id:null});
 }));
-app.put('/api/round-robin',auth,manager,asyncRoute(async(req,res)=>{
+app.put('/api/round-robin',auth,managerOrAction('settings.areas'),asyncRoute(async(req,res)=>{
  if(typeof req.body?.enabled!=='boolean')return res.status(400).json({error:'Invalid setting'});
  const r=await query('INSERT INTO crm_round_robin_settings(company_id,enabled) VALUES($1,$2) ON CONFLICT(company_id) DO UPDATE SET enabled=EXCLUDED.enabled,updated_at=now() RETURNING enabled,last_assignee_id,updated_at',[req.user.company_id,req.body.enabled]);
  res.json(r.rows[0]);
@@ -925,7 +956,7 @@ app.put('/api/round-robin',auth,manager,asyncRoute(async(req,res)=>{
 app.get('/api/conversations/agents',auth,asyncRoute(async(req,res)=>{
  res.json(await conversationAgentsRows(req.user,query));
 }));
-app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)=>{
+app.patch('/api/conversations/:id/assign',auth,managerOrAction('conversations.assign'),asyncRoute(async(req,res)=>{
  const assignee=req.body?.assignee_id;
  if(assignee!==null&&typeof assignee!=='string')return res.status(400).json({error:'Invalid assignee'});
  if(assignee){

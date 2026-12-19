@@ -7,6 +7,7 @@ const base='https://app.builderbot.cloud/api/v2/';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const uuid=s=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.sendStatus(403);
+const ownerOrBots=(req,res,next)=>req.user.role==='owner'||req.actionPermissions?.['settings.bots']===true?next():res.sendStatus(403);
 const missingProviderTable=e=>e?.code==='42P01'&&/crm_whatsapp_provider_settings/.test(String(e.message||''));
 async function selectedProvider(companyId){try{const r=await query('SELECT provider FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[companyId]);return r.rows[0]?.provider||'evolution'}catch(e){if(missingProviderTable(e))return 'evolution';throw e}}
 
@@ -74,7 +75,7 @@ export function registerBuilderbot(app,auth){
   const knjpro=await knjproMessagingStatus(req.user.company_id).catch(()=>({ready:false,webhook_ready:false}));
   res.json({provider:row.rows[0]?.provider||'evolution',updated_at:row.rows[0]?.updated_at||null,evolution_configured:instances.rows[0].total>0,builderbot_configured:bot.rowCount>0,knjpro_configured:knjpro.ready,knjpro_webhook_ready:knjpro.webhook_ready,migration_required});
  }));
- app.put('/api/whatsapp-provider',auth,owner,wrap(async(req,res)=>{
+ app.put('/api/whatsapp-provider',auth,ownerOrBots,wrap(async(req,res)=>{
   const provider=req.body?.provider;
   if(!['evolution','builderbot','knjpro'].includes(provider))return res.status(400).json({error:'Proveedor inválido'});
   if(provider==='knjpro'){
