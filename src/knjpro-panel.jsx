@@ -1,4 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
+import {rateLimitMessage} from './rate-limit.js';
 
 const STRINGS = {
   es: {
@@ -144,6 +145,7 @@ export default function KnjproPanel({lang = 'es'}) {
     if (code === 'knjpro_not_configured') return t.notConfigured;
     if (code === 'knjpro_company_disabled') return t.companyDisabled;
     if (code === 'forbidden') return t.forbidden;
+    if (code === 'RATE_LIMITED' || code === 'knjpro_rate_limited') return rateLimitMessage(lang);
     return fallback || t.unavailable;
   }
   async function responseError(r) {
@@ -251,7 +253,12 @@ export default function KnjproPanel({lang = 'es'}) {
       const r = await fetch('/api/knjpro/sync-history', {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirm: true})});
       if (!r.ok) throw Error(await responseError(r));
       const result = await r.json();
-      setNotice(t.syncHistory + ': ' + result.conversations + ' conversaciones, ' + result.stored + ' mensajes nuevos.');
+      if (result.skipped === 'throttled') {
+        setNotice(t.syncHistory + ': ' + (lang === 'pt' ? 'sincronização recente, aguarde ~' : lang === 'en' ? 'recently synced, wait ~' : 'sincronización reciente, esperá ~') + (result.retry_after || 60) + ' s.');
+      } else {
+        setNotice(t.syncHistory + ': ' + result.conversations + ' conversaciones, ' + result.stored + ' mensajes nuevos.' +
+          (result.partial ? (lang === 'pt' ? ' Parcial: limite de solicitações do KNJ, tente novamente em alguns segundos.' : lang === 'en' ? ' Partial: KNJ rate limit, try again in a few seconds.' : ' Parcial: límite de solicitudes de KNJ, reintentá en unos segundos.') : ''));
+      }
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function load(kind) {

@@ -257,7 +257,7 @@ test('AI pause: remote applied, missing endpoint recorded, human takeover pauses
   const {state, queryFn} = fakeDb();
   const cfg = {instance_id: '123'};
   const calls = [];
-  const client = {setConversationAi: async (instance, phone, ai) => { calls.push([instance, phone, ai]); }};
+  const client = {setConversationAi: async (instance, phone, ai) => { calls.push([instance, phone, ai]); return {data: {ai_enabled: ai.ai_enabled, manual: !ai.ai_enabled, global_ai_enabled: true, effective_ai_enabled: ai.ai_enabled}}; }};
   const paused = await setKnjproAiPaused(company, '+598 94 920 949', true, 'user-1', {queryFn, client, cfg});
   assert.equal(paused.remote_applied, true);
   assert.deepEqual(calls, [['123', '59894920949', {ai_enabled: false, paused_until: null}]]);

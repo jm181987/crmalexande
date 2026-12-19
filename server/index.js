@@ -56,7 +56,7 @@ app.use('/api',(req,res,next)=>{
  bucket.count++;
  res.setHeader('X-RateLimit-Limit',String(limit));
  res.setHeader('X-RateLimit-Remaining',String(Math.max(0,limit-bucket.count)));
- if(bucket.count>limit){res.setHeader('Retry-After',String(Math.ceil((bucket.reset-now)/1000)));return res.status(429).json({error:'Too many requests. Please retry shortly.',code:'RATE_LIMITED'});}
+ if(bucket.count>limit){res.setHeader('Retry-After',String(Math.ceil((bucket.reset-now)/1000)));return res.status(429).json({error:'Too many requests. Please retry shortly.',code:'RATE_LIMITED',retry_after:Math.max(1,Math.ceil((bucket.reset-now)/1000))});}
  if(requestBuckets.size>maxBuckets){for(const [k,v] of requestBuckets){if(v.reset<=now)requestBuckets.delete(k);}if(requestBuckets.size>maxBuckets)requestBuckets.delete(requestBuckets.keys().next().value);}
  next();
 });

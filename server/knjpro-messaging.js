@@ -113,9 +113,14 @@ async function readyClient(companyId) {
 }
 const codedSendError = e => {
   if (e?.status === 503) return e;
+  // A KNJ 429 stays a 429 (with Retry-After) so callers/clients can back off
+  // instead of treating it as a generic provider failure and retrying blind.
+  if (e?.status === 429) return Object.assign(new Error('knjpro_rate_limited'),
+    {status: 429, code: 'knjpro_rate_limited', retryAfter: e.retryAfter ?? null});
   if (e?.status) return Object.assign(new Error('knjpro_http_' + e.status), {status: 502});
   return e;
 };
+export const isKnjproRateLimited = e => e?.status === 429 || e?.code === 'knjpro_rate_limited';
 
 // Send one message through KNJ. Returns the CRM external_id to store.
 // Throws coded errors (knjpro_not_configured / knjpro_http_<status>) so batch
@@ -339,7 +344,9 @@ export async function getKnjproAiState(companyId, phone, {queryFn = query, clien
     if (typeof data.ai_enabled === 'boolean' || data.manual === true) {
       const paused = data.manual === true || data.ai_enabled === false;
       const saved = await writeLocalAiState(companyId, normalized, paused, true, null, queryFn);
-      return {...saved, paused, remote_applied: true, paused_until: data.paused_until || saved.paused_until || null};
+      return {...saved, paused, remote_applied: true, paused_until: data.paused_until || saved.paused_until || null,
+        global_ai_enabled: typeof data.global_ai_enabled === 'boolean' ? data.global_ai_enabled : null,
+        effective_ai_enabled: typeof data.effective_ai_enabled === 'boolean' ? data.effective_ai_enabled : null};
     }
   } catch { /* endpoint not deployed yet or KNJ unreachable: local state wins */ }
   return local;
@@ -350,8 +357,9 @@ export async function setKnjproAiPaused(companyId, phone, paused, userId,
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) throw Object.assign(new Error('invalid_phone'), {status: 400});
   const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
+  let remote;
   try {
-    await ready.client.setConversationAi(ready.cfg.instance_id, normalized,
+    remote = await ready.client.setConversationAi(ready.cfg.instance_id, normalized,
       {ai_enabled: !paused, paused_until: null});
   } catch (e) {
     if (e?.status === 404 || e?.status === 501) {
@@ -360,8 +368,38 @@ export async function setKnjproAiPaused(companyId, phone, paused, userId,
     }
     throw codedSendError(e);
   }
+  // Verify what KNJ actually applied instead of trusting a 200: a resume
+  // that KNJ did not apply (stale alias pause, global AI off) must surface
+  // honestly, or the CRM shows "IA activa" while the bot stays silent.
+  const remotePaused = data => data && (typeof data.ai_enabled === 'boolean' || data.manual === true)
+    ? data.manual === true || data.ai_enabled === false : null;
+  let data = remote?.data || {};
+  let applied = remotePaused(data);
+  if (applied === null || applied !== paused) {
+    try {
+      const check = await ready.client.getConversationAi(ready.cfg.instance_id, normalized);
+      if (check?.data) { data = check.data; applied = remotePaused(data); }
+    } catch { /* verification read failed: handled below as unverified */ }
+  }
+  const globalAiEnabled = typeof data.global_ai_enabled === 'boolean' ? data.global_ai_enabled : null;
+  const effectiveAiEnabled = typeof data.effective_ai_enabled === 'boolean' ? data.effective_ai_enabled : null;
+  if (applied === null) {
+    const saved = await writeLocalAiState(companyId, normalized, paused, false, userId, queryFn);
+    return {...saved, paused, remote_applied: false, code: 'knjpro_ai_state_unverified',
+      global_ai_enabled: globalAiEnabled, effective_ai_enabled: effectiveAiEnabled};
+  }
+  if (applied !== paused) {
+    // Record the real remote state, not the desired one.
+    const saved = await writeLocalAiState(companyId, normalized, applied, true, userId, queryFn);
+    return {...saved, paused: applied, remote_applied: false, code: 'knjpro_ai_state_mismatch',
+      global_ai_enabled: globalAiEnabled, effective_ai_enabled: effectiveAiEnabled};
+  }
   const saved = await writeLocalAiState(companyId, normalized, paused, true, userId, queryFn);
-  return {...saved, paused, remote_applied: true};
+  return {...saved, paused, remote_applied: true,
+    global_ai_enabled: globalAiEnabled, effective_ai_enabled: effectiveAiEnabled,
+    // Conversation resumed but the bot-level AI switch is off: the next
+    // message still gets no AI reply until the global switch is turned on.
+    ...(paused === false && globalAiEnabled === false ? {code: 'knjpro_global_ai_disabled'} : {})};
 }
 
 // A human replying from Conversaciones takes over: pause the AI first so
@@ -389,61 +427,112 @@ export async function markKnjproAiPausedLocal(companyId, phone, userId, queryFn 
 // Pull conversations/messages from KNJ so bot replies, names and numbers are
 // visible even if a webhook was missed. Idempotent by message id; old inbound
 // messages do not inflate unread counts.
+// One history sync per company at a time, and at most one start per minute:
+// the panel button plus several open tabs used to fan out up to 50 KNJ
+// conversation calls each and trip both rate limiters.
+const historySyncState = new Map();
+export const KNJ_HISTORY_SYNC_MIN_INTERVAL_MS = 60000;
 export async function syncKnjproHistory(companyId, {queryFn = query, client = null, cfg = null,
-  maxConversations = 50, messagesPerConversation = 100} = {}) {
-  const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
-  let conversations = 0, messages = 0, stored = 0, after;
-  while (conversations < maxConversations) {
-    const page = await ready.client.listConversations(ready.cfg.instance_id,
-      {limit: Math.min(100, maxConversations - conversations), after});
-    const rows = Array.isArray(page?.data) ? page.data : [];
-    if (!rows.length) break;
-    for (const row of rows) {
-      const identity = normalizeKnjproHistoryConversation(row);
-      if (!identity) continue;
-      conversations++;
-      await ensureKnjproContactConversation(companyId, identity, queryFn);
-      if (identity.phone && identity.paused !== null && identity.paused !== undefined) {
-        await writeLocalAiState(companyId, identity.phone, identity.paused, true, null, queryFn)
-          .catch(() => {});
-      }
-      const history = await ready.client.listConversationMessages(
-        ready.cfg.instance_id, identity.phone, {limit: messagesPerConversation});
-      const items = (Array.isArray(history?.data) ? history.data : [])
-        .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, identity.phone, identity.name))
-        .filter(Boolean)
-        .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-      for (const event of items) {
-        messages++;
-        const result = await storeKnjproEvent(companyId, event, {queryFn, countUnread: false});
-        if (result.stored) stored++;
-      }
-    }
-    after = page?.pagination?.next_after;
-    if (!after) break;
+  maxConversations = 50, messagesPerConversation = 100, now = Date.now()} = {}) {
+  const state = historySyncState.get(companyId);
+  if (state?.pending) return state.pending;
+  if (state && now - state.startedAt < KNJ_HISTORY_SYNC_MIN_INTERVAL_MS) {
+    return {conversations: 0, messages: 0, stored: 0, skipped: 'throttled',
+      retry_after: Math.ceil((KNJ_HISTORY_SYNC_MIN_INTERVAL_MS - (now - state.startedAt)) / 1000)};
   }
-  return {conversations, messages, stored};
+  const run = (async () => {
+    const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
+    let conversations = 0, messages = 0, stored = 0, after;
+    try {
+      while (conversations < maxConversations) {
+        const page = await ready.client.listConversations(ready.cfg.instance_id,
+          {limit: Math.min(100, maxConversations - conversations), after});
+        const rows = Array.isArray(page?.data) ? page.data : [];
+        if (!rows.length) break;
+        for (const row of rows) {
+          const identity = normalizeKnjproHistoryConversation(row);
+          if (!identity) continue;
+          conversations++;
+          await ensureKnjproContactConversation(companyId, identity, queryFn);
+          if (identity.phone && identity.paused !== null && identity.paused !== undefined) {
+            await writeLocalAiState(companyId, identity.phone, identity.paused, true, null, queryFn)
+              .catch(() => {});
+          }
+          const history = await ready.client.listConversationMessages(
+            ready.cfg.instance_id, identity.phone, {limit: messagesPerConversation});
+          const items = (Array.isArray(history?.data) ? history.data : [])
+            .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, identity.phone, identity.name))
+            .filter(Boolean)
+            .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+          for (const event of items) {
+            messages++;
+            const result = await storeKnjproEvent(companyId, event, {queryFn, countUnread: false});
+            if (result.stored) stored++;
+          }
+        }
+        after = page?.pagination?.next_after;
+        if (!after) break;
+      }
+    } catch (e) {
+      // Partial progress is real progress: report it instead of failing the
+      // whole sync (and inviting an immediate full retry) on a KNJ 429.
+      if (isKnjproRateLimited(e)) {
+        return {conversations, messages, stored, partial: true, rate_limited: true,
+          retry_after: e.retryAfter ?? null};
+      }
+      throw e;
+    }
+    return {conversations, messages, stored};
+  })();
+  historySyncState.set(companyId, {startedAt: now, pending: run});
+  try { return await run; }
+  finally {
+    const current = historySyncState.get(companyId);
+    if (current?.pending === run) historySyncState.set(companyId, {startedAt: current.startedAt});
+  }
 }
 
 const syncThrottle = new Map();
+export const KNJ_CONVERSATION_SYNC_MIN_INTERVAL_MS = 60000;
 export async function syncKnjproConversation(companyId, phone, deps = {}) {
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) return {stored: 0, skipped: 'invalid_phone'};
   const throttleKey = companyId + ':' + normalized;
-  if (Date.now() - (syncThrottle.get(throttleKey) || 0) < 30000) return {stored: 0, skipped: 'throttled'};
-  syncThrottle.set(throttleKey, Date.now());
-  const ready = deps.cfg && deps.client ? deps : await readyClient(companyId);
-  const history = await ready.client.listConversationMessages(ready.cfg.instance_id, normalized, {limit: 100});
-  const items = (Array.isArray(history?.data) ? history.data : [])
-    .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, normalized, null))
-    .filter(Boolean)
-    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-  let stored = 0;
-  for (const event of items) {
-    const result = await storeKnjproEvent(companyId, event, {queryFn: deps.queryFn || query, countUnread: false});
-    if (result.stored) stored++;
+  const now = deps.now ?? Date.now();
+  const state = syncThrottle.get(throttleKey);
+  if (state?.pending) return state.pending;
+  if (state && now - state.startedAt < KNJ_CONVERSATION_SYNC_MIN_INTERVAL_MS) {
+    return {stored: 0, skipped: 'throttled',
+      retry_after: Math.ceil((KNJ_CONVERSATION_SYNC_MIN_INTERVAL_MS - (now - state.startedAt)) / 1000)};
   }
-  return {messages: items.length, stored};
+  const run = (async () => {
+    const ready = deps.cfg && deps.client ? deps : await readyClient(companyId);
+    let history;
+    try {
+      history = await ready.client.listConversationMessages(ready.cfg.instance_id, normalized, {limit: 100});
+    } catch (e) {
+      // Opening a conversation must never fail (or toast) because KNJ is
+      // rate-limiting history reads; webhooks keep the thread current.
+      if (isKnjproRateLimited(e)) return {stored: 0, skipped: 'rate_limited', retry_after: e.retryAfter ?? null};
+      throw e;
+    }
+    const items = (Array.isArray(history?.data) ? history.data : [])
+      .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, normalized, null))
+      .filter(Boolean)
+      .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+    let stored = 0;
+    for (const event of items) {
+      const result = await storeKnjproEvent(companyId, event, {queryFn: deps.queryFn || query, countUnread: false});
+      if (result.stored) stored++;
+    }
+    return {messages: items.length, stored};
+  })();
+  syncThrottle.set(throttleKey, {startedAt: now, pending: run});
+  try { return await run; }
+  finally {
+    const current = syncThrottle.get(throttleKey);
+    if (current?.pending === run) syncThrottle.set(throttleKey, {startedAt: current.startedAt});
+  }
 }
 
 // --- Inbound webhook ---------------------------------------------------------
@@ -555,9 +644,16 @@ export function registerKnjproSend(app, auth) {
       [req.user.company_id, contactId]);
     return consent.rows[0]?.opted_in === false;
   }
-  const sendError = (res, e) => e?.status === 503
-    ? res.status(503).json({error: 'KNJ BOT CLOUD no está configurado para esta empresa'})
-    : res.status(502).json({error: 'KNJ BOT CLOUD rechazó el mensaje'});
+  const sendError = (res, e) => {
+    if (e?.status === 429 || e?.code === 'knjpro_rate_limited') {
+      if (e.retryAfter) res.setHeader('Retry-After', String(Math.ceil(e.retryAfter)));
+      return res.status(429).json({error: 'Demasiadas solicitudes seguidas a KNJ. Esperá unos segundos y reintentá.',
+        code: 'RATE_LIMITED', retry_after: e.retryAfter ?? null});
+    }
+    return e?.status === 503
+      ? res.status(503).json({error: 'KNJ BOT CLOUD no está configurado para esta empresa'})
+      : res.status(502).json({error: 'KNJ BOT CLOUD rechazó el mensaje'});
+  };
 
   // Human text send. Pauses the AI first (takeover, no double reply).
   app.post('/api/conversations/:id/knjpro-send', auth, wrap(async (req, res) => {
@@ -640,6 +736,8 @@ export function registerKnjproSend(app, auth) {
     const state = await getKnjproAiState(req.user.company_id, number);
     res.json({paused: state.paused, paused_until: state.paused_until || null,
       remote_applied: state.remote_applied === true, updated_at: state.updated_at || null,
+      global_ai_enabled: state.global_ai_enabled ?? null,
+      effective_ai_enabled: state.effective_ai_enabled ?? null,
       provider: 'knjpro', chat_provider: 'knjpro', method: 'conversation_ai'});
   }));
   app.put('/api/conversations/:id/knjpro-ai', auth, wrap(async (req, res) => {
@@ -651,10 +749,18 @@ export function registerKnjproSend(app, auth) {
     if (!number) return res.status(409).json({error: 'No se pudo identificar un número WhatsApp válido. Revisá el teléfono del contacto.'});
     try {
       const state = await setKnjproAiPaused(req.user.company_id, number, req.body.paused, req.user.id);
+      const warnings = {
+        knjpro_ai_pause_unsupported: 'KNJ todavía no expone la pausa por conversación; quedó registrada en el CRM y se aplicará cuando el endpoint esté disponible.',
+        knjpro_ai_state_unverified: 'KNJ no confirmó el nuevo estado de la IA; verificá en unos segundos antes de asumir que cambió.',
+        knjpro_ai_state_mismatch: 'KNJ no aplicó el cambio de IA para esta conversación; se muestra el estado real que devolvió KNJ.',
+        knjpro_global_ai_disabled: 'La conversación quedó reactivada, pero la IA global del bot está apagada en KNJ: no va a responder hasta reactivarla en el panel KNJ.'
+      };
       res.status(state.remote_applied ? 200 : 202).json({ok: true, paused: state.paused,
         remote_applied: state.remote_applied, code: state.code || null,
+        global_ai_enabled: state.global_ai_enabled ?? null,
+        effective_ai_enabled: state.effective_ai_enabled ?? null,
         provider: 'knjpro', chat_provider: 'knjpro', method: 'conversation_ai',
-        ...(state.remote_applied ? {} : {warning: 'KNJ todavía no expone la pausa por conversación; quedó registrada en el CRM y se aplicará cuando el endpoint esté disponible.'})});
+        ...(state.code && warnings[state.code] ? {warning: warnings[state.code]} : {})});
     } catch (e) { return sendError(res, e); }
   }));
 
