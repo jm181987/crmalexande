@@ -144,14 +144,38 @@ const missingSchema = error => ['42P01', '42703'].includes(error?.code);
 // Route one conversation after an inbound message. Never throws for a
 // missing schema (SQL not applied yet) and never overrides a manual
 // assignment. Returns a small decision record for logging/tests.
+async function loadAreaRouting(companyId, queryFn) {
+  const settings = await queryFn(
+    'SELECT enabled,min_confidence FROM public.crm_agent_area_settings WHERE company_id=$1',
+    [companyId]);
+  if (!settings.rows[0]?.enabled) return {enabled: false};
+  const [rules, agents] = await Promise.all([
+    queryFn(
+      `SELECT area_name AS area,keywords,enabled,priority
+         FROM public.crm_agent_area_rules
+        WHERE company_id=$1 AND enabled=true ORDER BY priority DESC,area_name`,
+      [companyId]),
+    queryFn(
+      `SELECT u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas,
+              count(v.id) FILTER (WHERE v.status='open')::int AS open_conversations
+         FROM users u
+         LEFT JOIN conversations v
+           ON v.assignee_id=u.id AND v.company_id=u.company_id
+        WHERE u.company_id=$1 AND u.role='agent' AND u.is_active=true
+        GROUP BY u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas`,
+      [companyId])
+  ]);
+  return {enabled: true,
+    minConfidence: Number(settings.rows[0].min_confidence) || 0.65,
+    rules: rules.rows, agents: agents.rows};
+}
+
 export async function routeConversationByArea(
-  {companyId, conversationId, text = '', signal = null}, queryFn) {
+  {companyId, conversationId, text = '', signal = null}, queryFn, preloaded = null) {
   try {
-    const settings = await queryFn(
-      'SELECT enabled,min_confidence FROM public.crm_agent_area_settings WHERE company_id=$1',
-      [companyId]);
-    if (!settings.rows[0]?.enabled) return {routed: false, reason: 'disabled'};
-    const minConfidence = Number(settings.rows[0].min_confidence) || 0.65;
+    const routing = preloaded || await loadAreaRouting(companyId, queryFn);
+    if (!routing.enabled) return {routed: false, reason: 'disabled'};
+    const minConfidence = routing.minConfidence;
 
     const conv = await queryFn(
       `SELECT id,contact_id,assignee_id,assignment_area,assignment_source,
@@ -172,25 +196,14 @@ export async function routeConversationByArea(
       if (bodies.length) context = bodies.join('\n');
     } catch { /* latest text alone is enough */ }
 
-    const [rules, agents] = await Promise.all([
-      queryFn(
-        `SELECT area_name AS area,keywords,enabled,priority
-           FROM public.crm_agent_area_rules
-          WHERE company_id=$1 AND enabled=true ORDER BY priority DESC,area_name`,
-        [companyId]),
-      queryFn(
-        `SELECT u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas,
-                count(v.id) FILTER (WHERE v.status='open')::int AS open_conversations
-           FROM users u
-           LEFT JOIN conversations v
-             ON v.assignee_id=u.id AND v.company_id=u.company_id
-          WHERE u.company_id=$1 AND u.role='agent' AND u.is_active=true
-          GROUP BY u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas`,
-        [companyId])
-    ]);
-
-    const decision = classifyConversation(
-      {text: context, rules: rules.rows, signal});
+    // A new message that clearly states a different need reclassifies the
+    // chat; a vague follow-up falls back to recent context and keeps the
+    // current responsible. Manual assignment was already excluded above.
+    const latestDecision = classifyConversation(
+      {text, rules: routing.rules, signal});
+    const decision = latestDecision && latestDecision.confidence >= minConfidence
+      ? latestDecision
+      : classifyConversation({text: context, rules: routing.rules, signal});
     const confident = decision && decision.confidence >= minConfidence;
 
     if (!confident) {
@@ -213,10 +226,30 @@ export async function routeConversationByArea(
           decision?.confidence ?? null);
         return {routed: false, reason: 'general_queue', decision};
       }
-      return {routed: false, reason: 'low_confidence', decision};
+      if (!current.assignee_id &&
+          [null, undefined, 'general_queue'].includes(current.assignment_source)) {
+        await queryFn(
+          `UPDATE conversations
+              SET assignment_area=NULL,assignment_source='general_queue',
+                  assignment_reason=$3,assignment_confidence=$4,
+                  assignment_updated_at=now(),updated_at=now()
+            WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+          [conversationId, companyId, 'Sin área clara: cola general',
+           decision?.confidence ?? null]);
+      }
+      return {routed: false, reason: 'general_queue', decision};
     }
 
-    const agent = chooseAreaAgent(agents.rows, decision.area);
+    let agent = chooseAreaAgent(routing.agents, decision.area);
+    // Stability: re-running routing (history import, vague follow-up) must
+    // not bounce a chat between agents of the same area by load alone.
+    if (agent && current.assignment_source === 'area' && current.assignee_id &&
+        areaKey(current.assignment_area) === areaKey(decision.area)) {
+      const currentAgent = routing.agents.find(a =>
+        String(a.id) === String(current.assignee_id) &&
+        chooseAreaAgent([a], decision.area));
+      if (currentAgent) agent = currentAgent;
+    }
     const reason = decision.matched.length
       ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
       : 'Área ' + decision.area + ' · señal del bot';
@@ -254,6 +287,7 @@ export async function routeConversationByArea(
       'UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
       [current.contact_id, agent.id, companyId]).catch(() => {});
     if (changed) {
+      agent.open_conversations = (Number(agent.open_conversations) || 0) + 1;
       await recordEvent(queryFn, companyId, conversationId, agent.id,
         decision.area, decision.source, reason, decision.confidence);
     }
@@ -276,10 +310,37 @@ async function recordEvent(queryFn, companyId, conversationId, assigneeId,
   } catch { /* audit table optional until the SQL runs */ }
 }
 
+// Route many imported conversations with one settings/rules/agents load:
+// history import must classify every chat without a query fan-out or any
+// extra external requests. Items: [{conversationId, text, signal}].
+export async function routeConversationsByArea(companyId, items, queryFn) {
+  const unique = [...new Map((items || []).filter(i => i?.conversationId)
+    .map(i => [String(i.conversationId), i])).values()];
+  if (!unique.length) return {assigned: 0, general_queue: 0, no_agent: 0, skipped: 0};
+  let routing;
+  try { routing = await loadAreaRouting(companyId, queryFn); }
+  catch (error) {
+    if (missingSchema(error)) return {assigned: 0, general_queue: 0, no_agent: 0, skipped: unique.length};
+    throw error;
+  }
+  const summary = {assigned: 0, general_queue: 0, no_agent: 0, skipped: 0};
+  if (!routing.enabled) { summary.skipped = unique.length; return summary; }
+  for (const item of unique) {
+    const result = await routeInboundByArea(
+      {companyId, conversationId: item.conversationId,
+       text: item.text || '', signal: item.signal || null}, queryFn, routing);
+    if (result.routed) summary.assigned++;
+    else if (result.reason === 'general_queue') summary.general_queue++;
+    else if (result.reason === 'no_agent') summary.no_agent++;
+    else summary.skipped++;
+  }
+  return summary;
+}
+
 // Fire-and-forget wrapper for webhook paths: routing must never break
 // message ingestion for any provider.
-export function routeInboundByArea(args, queryFn) {
-  return routeConversationByArea(args, queryFn).catch(error => {
+export function routeInboundByArea(args, queryFn, preloaded = null) {
+  return routeConversationByArea(args, queryFn, preloaded).catch(error => {
     console.warn('[agent-area] routing skipped:', error?.code || error?.message);
     return {routed: false, reason: 'error'};
   });

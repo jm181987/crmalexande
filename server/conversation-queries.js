@@ -14,6 +14,23 @@ export const invalidateConversationList = companyId =>
 
 const isAgent = user => user.role === 'agent';
 
+// Visibility rule: once a chat has a responsible, only that agent sees it.
+// The company owner sees every chat (with responsible · area badge), and a
+// global admin in support mode acts as owner on the active company
+// (auth rewrites role to 'owner' + support_mode, verified against
+// crm_platform_admins). Managers keep their existing full view; the
+// general queue (no responsible) stays visible to owner/admin/manager,
+// never to another agent.
+export function canSeeConversation(user, conversation) {
+  if (!user || !conversation) return false;
+  if (String(conversation.company_id) !== String(user.company_id)) return false;
+  if (isAgent(user)) {
+    return Boolean(conversation.assignee_id) &&
+      String(conversation.assignee_id) === String(user.id);
+  }
+  return ['owner', 'manager'].includes(user.role) || user.support_mode === true;
+}
+
 export async function conversationListRows(user, queryFn) {
   const key = tenantKey(user.company_id, isAgent(user) ? user.id : null, 'conv-list');
   return listCache.get(key, async () => {
