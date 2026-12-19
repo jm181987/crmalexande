@@ -7,7 +7,6 @@ const base='https://app.builderbot.cloud/api/v2/';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const uuid=s=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.sendStatus(403);
-const operator=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.sendStatus(403);
 const missingProviderTable=e=>e?.code==='42P01'&&/crm_whatsapp_provider_settings/.test(String(e.message||''));
 async function selectedProvider(companyId){try{const r=await query('SELECT provider FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[companyId]);return r.rows[0]?.provider||'evolution'}catch(e){if(missingProviderTable(e))return 'evolution';throw e}}
 
@@ -16,7 +15,7 @@ const key=()=>{if(secret().length<32)throw Object.assign(new Error('BUILDERBOT_E
 const hash=s=>createHash('sha256').update(s).digest('hex');
 function encrypt(s){const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key(),iv),v=Buffer.concat([c.update(s,'utf8'),c.final()]);return [iv.toString('hex'),c.getAuthTag().toString('hex'),v.toString('hex')].join(':')}
 function decrypt(s){const [iv,tag,data]=s.split(':'),c=createDecipheriv('aes-256-gcm',key(),Buffer.from(iv,'hex'));c.setAuthTag(Buffer.from(tag,'hex'));return Buffer.concat([c.update(Buffer.from(data,'hex')),c.final()]).toString('utf8')}
-async function settings(companyId){const r=await query('SELECT * FROM public.crm_builderbot_settings WHERE company_id=$1',[companyId]);if(!r.rowCount)throw Object.assign(new Error('Sistema IA 2 no está configurado. Guardá primero el ID del bot y la API Key.'),{status:409});return r.rows[0]}
+async function settings(companyId){let r;try{r=await query('SELECT * FROM public.crm_builderbot_settings WHERE company_id=$1',[companyId])}catch(e){if(e?.code==='42P01')throw Object.assign(new Error('Sistema IA 2 no está configurado. Guardá primero el ID del bot y la API Key.'),{status:409});throw e}if(!r.rowCount)throw Object.assign(new Error('Sistema IA 2 no está configurado. Guardá primero el ID del bot y la API Key.'),{status:409});return r.rows[0]}
 async function remote(cfg,path,method='GET',body){
  const r=await fetch(base+encodeURIComponent(cfg.bot_id)+path,{method,headers:{'x-api-builderbot':decrypt(cfg.api_key_encrypted),'Content-Type':'application/json'},...(body!==undefined?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(15000)});
  const data=await r.json().catch(()=>({}));
@@ -53,8 +52,9 @@ export function registerBuilderbot(app,auth){
  app.get('/api/whatsapp-provider',auth,wrap(async(req,res)=>{
   let row={rows:[]},migration_required=false;
   try{row=await query('SELECT provider,updated_at FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(!missingProviderTable(e))throw e;migration_required=true}
-  const bot=await query('SELECT bot_id FROM public.crm_builderbot_settings WHERE company_id=$1',[req.user.company_id]);
-  const instances=await query("SELECT count(*)::int AS total FROM public.crm_evolution_instances WHERE company_id=$1 AND status <> 'deleted'",[req.user.company_id]);
+  let bot={rowCount:0},instances={rows:[{total:0}]};
+  try{bot=await query('SELECT bot_id FROM public.crm_builderbot_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(e?.code!=='42P01')throw e}
+  try{instances=await query("SELECT count(*)::int AS total FROM public.crm_evolution_instances WHERE company_id=$1 AND status <> 'deleted'",[req.user.company_id])}catch(e){if(e?.code!=='42P01')throw e}
   const knjpro=await knjproMessagingStatus(req.user.company_id).catch(()=>({ready:false,webhook_ready:false}));
   res.json({provider:row.rows[0]?.provider||'evolution',updated_at:row.rows[0]?.updated_at||null,evolution_configured:instances.rows[0].total>0,builderbot_configured:bot.rowCount>0,knjpro_configured:knjpro.ready,knjpro_webhook_ready:knjpro.webhook_ready,migration_required});
  }));
@@ -94,7 +94,7 @@ export function registerBuilderbot(app,auth){
   }catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')console.error('Provider audit failed',e?.code||e?.message)}
   res.json({provider,ok:true,audited,actor});
  }));
- app.post('/api/conversations/:id/builderbot-send',auth,operator,wrap(async(req,res)=>{
+ app.post('/api/conversations/:id/builderbot-send',auth,wrap(async(req,res)=>{
   const selected=await selectedProvider(req.user.company_id);
   if(selected!=='builderbot')return res.status(409).json({error:'Sistema IA 2 no es el proveedor activo'});
   const body=req.body?.body;
@@ -127,17 +127,17 @@ export function registerBuilderbot(app,auth){
   res.json({ok:true,webhook_token:token,webhook_url:'/api/webhooks/builderbot/'+bot_id+'?token='+token,notice:'Guardá el token o la URL secreta: no se volverán a mostrar'});
  }));
  app.post('/api/builderbot/test',auth,owner,wrap(async(req,res)=>{try{const c=await settings(req.user.company_id);const data=await remote(c,'/settings');res.json({ok:true,settings:data})}catch(e){err(res,e)}}));
- app.get('/api/builderbot/templates',auth,operator,wrap(async(req,res)=>{try{const c=await settings(req.user.company_id);res.json(await remote(c,'/whatsapp-template?limit=100'))}catch(e){err(res,e)}}));
- app.post('/api/builderbot/messages',auth,operator,wrap(async(req,res)=>{const {contact_id,content,media_url}=req.body||{};if(!uuid(contact_id)||typeof content!=='string'||!content.trim()||content.length>4000||(media_url!==undefined&&(!/^https:\/\//.test(media_url)||media_url.length>2000)))return res.sendStatus(400);
-  const r=await query('SELECT phone FROM contacts WHERE company_id=$1 AND id=$2',[req.user.company_id,contact_id]);if(!r.rowCount)return res.sendStatus(404);
+ app.get('/api/builderbot/templates',auth,wrap(async(req,res)=>{try{const c=await settings(req.user.company_id);res.json(await remote(c,'/whatsapp-template?limit=100'))}catch(e){err(res,e)}}));
+ app.post('/api/builderbot/messages',auth,wrap(async(req,res)=>{const {contact_id,content,media_url}=req.body||{};if(!uuid(contact_id)||typeof content!=='string'||!content.trim()||content.length>4000||(media_url!==undefined&&(!/^https:\/\//.test(media_url)||media_url.length>2000)))return res.sendStatus(400);
+  const r=await query('SELECT phone FROM contacts WHERE company_id=$1 AND id=$2'+(req.user.role==='agent'?' AND (owner_id=$3 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=contacts.id AND cv.company_id=contacts.company_id AND cv.assignee_id=$3))':''),req.user.role==='agent'?[req.user.company_id,contact_id,req.user.id]:[req.user.company_id,contact_id]);if(!r.rowCount)return res.sendStatus(404);
   const number=String(r.rows[0].phone||'').replace(/\D/g,'');if(!/^\d{8,15}$/.test(number))return res.status(400).json({error:'Invalid contact phone'});
   const consent=await query("SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=$2 AND channel='whatsapp'",[req.user.company_id,contact_id]);
   if(consent.rows[0]?.opted_in===false)return res.status(409).json({error:'El contacto rechazó recibir mensajes de WhatsApp'});
   try{const c=await settings(req.user.company_id);res.json(await remote(c,'/messages','POST',{number,messages:{content:content.trim(),...(media_url?{mediaUrl:media_url}:{})},checkIfExists:true}))}catch(e){err(res,e)}
  }));
- app.post('/api/builderbot/templates/send',auth,operator,wrap(async(req,res)=>{const {contact_id,template_name,language_code,components=[]}=req.body||{};
+ app.post('/api/builderbot/templates/send',auth,wrap(async(req,res)=>{const {contact_id,template_name,language_code,components=[]}=req.body||{};
   if(!uuid(contact_id)||typeof template_name!=='string'||!/^[\w.-]{1,100}$/.test(template_name)||typeof language_code!=='string'||!/^[a-z]{2}(?:_[A-Z]{2})?$/.test(language_code)||!Array.isArray(components)||JSON.stringify(components).length>8000)return res.sendStatus(400);
-  const r=await query('SELECT phone FROM contacts WHERE company_id=$1 AND id=$2',[req.user.company_id,contact_id]);if(!r.rowCount)return res.sendStatus(404);
+  const r=await query('SELECT phone FROM contacts WHERE company_id=$1 AND id=$2'+(req.user.role==='agent'?' AND (owner_id=$3 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=contacts.id AND cv.company_id=contacts.company_id AND cv.assignee_id=$3))':''),req.user.role==='agent'?[req.user.company_id,contact_id,req.user.id]:[req.user.company_id,contact_id]);if(!r.rowCount)return res.sendStatus(404);
   const to=String(r.rows[0].phone||'').replace(/\D/g,'');if(!/^\d{8,15}$/.test(to))return res.sendStatus(400);
   const consent=await query("SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=$2 AND channel='whatsapp'",[req.user.company_id,contact_id]);
   if(consent.rows[0]?.opted_in===false)return res.status(409).json({error:'El contacto rechazó recibir mensajes de WhatsApp'});
@@ -174,7 +174,7 @@ export function registerBuilderbot(app,auth){
  };
  // Human takeover: BuilderBot's per-number blacklist stops bot replies,
  // while Evolution continues to receive and send WhatsApp messages.
- app.get('/api/conversations/:id/builderbot-ai',auth,operator,wrap(async(req,res)=>{
+ app.get('/api/conversations/:id/builderbot-ai',auth,wrap(async(req,res)=>{
   if(!uuid(req.params.id))return res.sendStatus(400);
   const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
   const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),args);
@@ -184,7 +184,7 @@ export function registerBuilderbot(app,auth){
   const state=await query('SELECT paused,updated_at FROM public.crm_builderbot_contact_ai WHERE company_id=$1 AND phone=$2',[req.user.company_id,number]);
   res.json({paused:state.rows[0]?.paused??null,updated_at:state.rows[0]?.updated_at??null,remote_control_enabled:true,method:'blacklist',provider:'builderbot',chat_provider:'evolution'});
  }));
- app.put('/api/conversations/:id/builderbot-ai',auth,operator,wrap(async(req,res)=>{
+ app.put('/api/conversations/:id/builderbot-ai',auth,wrap(async(req,res)=>{
   if(!uuid(req.params.id)||typeof req.body?.paused!=='boolean')return res.sendStatus(400);
   const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
   const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),args);
