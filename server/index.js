@@ -35,6 +35,8 @@ import {conversationListRows,conversationAgentsRows,chatMessageRows} from './con
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
+import {createAuthCache} from './auth-cache.js';
+const authReadCache=createAuthCache({ttlMs:15000});
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
@@ -79,6 +81,10 @@ const auth=asyncRoute(async(req,res,next)=>{
  let data;
  try{data=jwt.verify(token,secret,{algorithms:['HS256']});}
  catch(err){return res.status(401).json({error:err.name==='TokenExpiredError'?'Session expired':'Invalid session',code:err.name==='TokenExpiredError'?'SESSION_EXPIRED':'INVALID_SESSION'});}
+ // Read-only auth cache: polling ticks reuse the resolved user/tool/module
+ // checks for 15 s instead of 2-3 DB queries per tick. Writes bypass it.
+ const authCacheKey=(req.method==='GET'||req.method==='HEAD')?createHash('sha256').update(token).digest('hex').slice(0,24)+':'+req.path.split('/').slice(0,3).join('/'):null;
+ if(authCacheKey){const cached=authReadCache.get(authCacheKey);if(cached){req.user={...cached};tenantContext.enterWith({companyId:req.user.company_id});return next()}}
  // Database failures must not be reported as invalid credentials.
  const r=process.env.TENANT_RLS_ENABLED==='true'?await query('SELECT * FROM public.crm_auth_user_by_id($1)',[data.sub]):await query('SELECT id,company_id,name,email,role FROM users WHERE id=$1 AND is_active=true',[data.sub]);
  if(!r.rowCount)return res.status(401).json({error:'User account unavailable',code:'ACCOUNT_UNAVAILABLE'});
@@ -134,6 +140,7 @@ const auth=asyncRoute(async(req,res,next)=>{
    if(!permissionAllows(permissions,moduleKey,effectiveAction))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
   }
  }
+ if(authCacheKey)authReadCache.set(authCacheKey,req.user);
  tenantContext.enterWith({companyId:req.user.company_id});next();
 });
 const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'?next():res.status(403).json({error:'Forbidden'});
@@ -414,13 +421,15 @@ app.get('/api/auth/me',auth,asyncRoute(async(req,res)=>{
  res.json({user:{...req.user,company_name:company.rows[0].name}});
 }));
 app.get('/api/dashboard',auth,asyncRoute(async(req,res)=>{
- const u=req.user,scope=ownerSql(u),q=p(u),[a,b,c,d,e]=await Promise.all([
- query('SELECT count(*)::int AS n FROM contacts WHERE company_id=$1'+scope,q),
- query("SELECT count(*)::int AS n,coalesce(sum(value),0)::float AS amount FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='open'"+scope,q),
- query("SELECT coalesce(sum(value),0)::float AS amount FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='won'"+scope,q),
- query('SELECT count(*)::int AS n FROM conversations WHERE company_id=$1'+ownerSql(u,'assignee_id'),q),
- query('SELECT count(*)::int AS n FROM tasks WHERE company_id=$1 AND completed=false'+scope,q)]);
- res.json({leads:a.rows[0].n,deals:b.rows[0],won:c.rows[0].amount,conversations:d.rows[0].n,pendingTasks:e.rows[0].n});
+ const u=req.user,scope=ownerSql(u),q=p(u);
+ const r=await query('SELECT (SELECT count(*)::int FROM contacts WHERE company_id=$1'+scope+') AS leads,'
+  +"(SELECT count(*)::int FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='open'"+scope+') AS deals_n,'
+  +"(SELECT coalesce(sum(value),0)::float FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='open'"+scope+') AS deals_amount,'
+  +"(SELECT coalesce(sum(value),0)::float FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='won'"+scope+') AS won,'
+  +' (SELECT count(*)::int FROM conversations WHERE company_id=$1'+ownerSql(u,'assignee_id')+') AS conversations,'
+  +' (SELECT count(*)::int FROM tasks WHERE company_id=$1 AND completed=false'+scope+') AS pending_tasks',q);
+ const row=r.rows[0];
+ res.json({leads:row.leads,deals:{n:row.deals_n,amount:row.deals_amount},won:row.won,conversations:row.conversations,pendingTasks:row.pending_tasks});
 }));
 // Company-scoped commercial metrics. All aggregates respect agent ownership.
 

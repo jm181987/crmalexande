@@ -36,7 +36,7 @@ export async function conversationListRows(user, queryFn) {
   return listCache.get(key, async () => {
     const args = isAgent(user) ? [user.company_id, user.id] : [user.company_id];
     const base =
-      '(SELECT body FROM messages m WHERE m.conversation_id=v.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_message,' +
+      '(SELECT left(body,240) FROM messages m WHERE m.conversation_id=v.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_message,' +
       '(SELECT max(m.created_at) FROM messages m WHERE m.conversation_id=v.id) AS last_message_at ' +
       'FROM conversations v JOIN companies co ON co.id=v.company_id JOIN contacts c ON c.id=v.contact_id AND c.company_id=v.company_id ' +
       'LEFT JOIN users u ON u.id=v.assignee_id AND u.company_id=v.company_id WHERE v.company_id=$1' +
@@ -95,12 +95,24 @@ export async function chatMessageRows(user, conversationId, afterId, queryFn) {
   if (!identity.rowCount) return null;
   const {contact_id, phone, lid} = identity.rows[0];
   const variants = knjproPhoneVariants(phone);
-  const args = [conversationId, user.company_id, contact_id,
-    variants.length ? variants : null, lid || null, isAgent(user) ? user.id : null];
+  // Resolve sibling conversation ids first (conversations+contacts of this
+  // company only, phone-digits index), then read messages by
+  // conversation_id index. The old single query OR-ed a regexp_replace over
+  // every message row of the company on every 6 s poll tick.
+  const siblings = await queryFn(
+    "SELECT v.id FROM conversations v JOIN contacts sc ON sc.id=v.contact_id AND sc.company_id=v.company_id " +
+    "WHERE v.company_id=$2 AND (v.id=$1 OR (v.channel='whatsapp' AND (" +
+    "v.contact_id=$3 " +
+    "OR ($4::text[] IS NOT NULL AND regexp_replace(coalesce(sc.phone,''),'[^0-9]','','g')=ANY($4::text[])) " +
+    "OR ($5::text IS NOT NULL AND sc.custom_fields->>'whatsapp_lid'=$5)))) " +
+    "AND ($6::uuid IS NULL OR v.id=$1 OR v.assignee_id=$6)",
+    [conversationId, user.company_id, contact_id,
+     variants.length ? variants : null, lid || null, isAgent(user) ? user.id : null]);
+  const siblingIds = siblings.rows.map(row => row.id);
+  if (!siblingIds.includes(conversationId)) siblingIds.push(conversationId);
+  const args = [siblingIds, user.company_id, conversationId];
   let cursorSql = '', cursorRow = null;
   if (afterId) {
-    // Cursor must belong to this tenant too: a foreign message id is
-    // ignored (full newest page) instead of leaking its timestamp.
     const cursor = await queryFn(
       'SELECT m.created_at,m.id FROM messages m ' +
       'JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2 WHERE m.id=$1',
@@ -108,13 +120,9 @@ export async function chatMessageRows(user, conversationId, afterId, queryFn) {
     if (cursor.rowCount) {
       cursorRow = cursor.rows[0];
       args.push(cursorRow.created_at);
-      cursorSql = " AND m.created_at>($7::timestamptz - interval '2 minutes')";
+      cursorSql = " AND m.created_at>($4::timestamptz - interval '2 minutes')";
     }
   }
-  const sibling = `(v.id=$1 OR (v.channel='whatsapp' AND m.direction IN ('inbound','outbound') AND (
-     v.contact_id=$3
-     OR ($4::text[] IS NOT NULL AND regexp_replace(coalesce(sc.phone,''),'[^0-9]','','g')=ANY($4::text[]))
-     OR ($5::text IS NOT NULL AND sc.custom_fields->>'whatsapp_lid'=$5))))`;
   const order = cursorSql
     ? 'ORDER BY m.created_at ASC,m.id ASC LIMIT 200'
     : 'ORDER BY m.created_at DESC,m.id DESC LIMIT 500';
@@ -122,9 +130,9 @@ export async function chatMessageRows(user, conversationId, afterId, queryFn) {
     `SELECT m.*,u.name AS sender_name,co.name AS company_name FROM messages m
      JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2
      JOIN companies co ON co.id=v.company_id
-     JOIN contacts sc ON sc.id=v.contact_id AND sc.company_id=v.company_id
      LEFT JOIN users u ON u.id=m.sender_id AND u.company_id=v.company_id
-     WHERE ${sibling} AND ($6::uuid IS NULL OR v.id=$1 OR v.assignee_id=$6)${cursorSql} ${order}`,
+     WHERE m.conversation_id=ANY($1::uuid[])
+       AND (v.id=$3 OR m.direction IN ('inbound','outbound'))${cursorSql} ${order}`,
     args);
   if (cursorSql) {
     const rows = visibleChatMessages(r.rows);
