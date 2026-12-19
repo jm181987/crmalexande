@@ -141,3 +141,131 @@ test('conversation visibility by assignee and company', () => {
     {id: 'admin', company_id: 'barao', role: 'owner', support_mode: true},
     chat), true);
 });
+
+// --- Granular action permissions -------------------------------------------
+import {
+  ACTION_PERMISSIONS, defaultActionPermissions, resolveActionPermissions,
+  actionPermissionForRequest, validateActionPermissions, loadUserPermissions
+} from '../server/user-permissions.js';
+import fs from 'node:fs';
+
+test('action defaults preserve historical role behavior', () => {
+  const agent = defaultActionPermissions('agent');
+  assert.equal(agent['conversations.reply'], true);
+  assert.equal(agent['conversations.ai_control'], true);
+  assert.equal(agent['conversations.assign'], false);
+  assert.equal(agent['conversations.delete'], false);
+  assert.equal(agent['contacts.delete'], false);
+  assert.equal(agent['opportunities.move_stage'], true);
+  assert.equal(agent['campaigns.send'], false);
+  assert.equal(agent['settings.users'], false);
+  const manager = defaultActionPermissions('manager');
+  assert.equal(manager['conversations.assign'], true);
+  assert.equal(manager['opportunities.pipelines_manage'], true);
+  assert.equal(manager['ai.configure'], true);
+  assert.equal(manager['conversations.delete'], false);
+  assert.equal(manager['settings.users'], false);
+  assert.equal(manager['settings.credentials'], false);
+  const owner = defaultActionPermissions('owner');
+  assert.ok(ACTION_PERMISSIONS.every(k => owner[k] === true));
+});
+
+test('explicit action restriction wins; partial rows keep other defaults', () => {
+  const modules = defaultPermissionsForRole('agent');
+  const {actions, configured} = resolveActionPermissions('agent', modules, [
+    {permission_key: 'conversations.reply', allowed: false},
+    {permission_key: 'conversations.assign', allowed: true}
+  ]);
+  assert.equal(configured, true);
+  assert.equal(actions['conversations.reply'], false);
+  assert.equal(actions['conversations.assign'], true);
+  assert.equal(actions['conversations.ai_control'], true);
+});
+
+test('action grant never opens a module the user cannot view', () => {
+  const modules = defaultPermissionsForRole('agent');
+  modules.settings = {view: false, create: false, edit: false, delete: false};
+  const {actions} = resolveActionPermissions('agent', modules, [
+    {permission_key: 'settings.users', allowed: true},
+    {permission_key: 'settings.permissions', allowed: true}
+  ]);
+  assert.equal(actions['settings.users'], false);
+  assert.equal(actions['settings.permissions'], false);
+});
+
+test('request mapping covers sensitive actions, not plain reads', () => {
+  const id = '123e4567-e89b-12d3-a456-426614174000';
+  assert.equal(actionPermissionForRequest(
+    'POST', `/api/conversations/${id}/knjpro-send`), 'conversations.reply');
+  assert.equal(actionPermissionForRequest(
+    'POST', `/api/conversations/${id}/takeover`),
+    'conversations.ai_control');
+  assert.equal(actionPermissionForRequest(
+    'PATCH', `/api/conversations/${id}/assign`), 'conversations.assign');
+  assert.equal(actionPermissionForRequest(
+    'DELETE', `/api/conversations/${id}`), 'conversations.delete');
+  assert.equal(actionPermissionForRequest(
+    'DELETE', `/api/contacts/${id}`), 'contacts.delete');
+  assert.equal(actionPermissionForRequest(
+    'PATCH', `/api/opportunities/${id}/stage`),
+    'opportunities.move_stage');
+  assert.equal(actionPermissionForRequest(
+    'GET', '/api/dashboard/export.pdf'), 'reports.export');
+  assert.equal(actionPermissionForRequest(
+    'PUT', `/api/users/${id}/permissions`), 'settings.permissions');
+  assert.equal(actionPermissionForRequest(
+    'POST', '/api/appointments',
+    {whatsapp_reminders: false, internal_reminders: false}), null);
+  assert.equal(actionPermissionForRequest(
+    'POST', '/api/appointments', {whatsapp_reminders: true}),
+    'calendar.reminders_manage');
+  assert.equal(actionPermissionForRequest('GET', '/api/contacts'), null);
+});
+
+test('validateActionPermissions rejects incomplete and locked grants', () => {
+  const modules = defaultPermissionsForRole('manager');
+  const actions = defaultActionPermissions('manager');
+  assert.equal(validateActionPermissions(actions, modules), null);
+  assert.match(validateActionPermissions({}, modules), /incompleta/);
+  assert.match(validateActionPermissions(
+    {...actions, 'settings.permissions': true}, modules), /owner/);
+  assert.match(validateActionPermissions(
+    {...actions, 'settings.branding': true}, modules), /identidad global/);
+  const noSettings = {...modules,
+    settings: {view: false, create: false, edit: false, delete: false}};
+  assert.match(validateActionPermissions(
+    {...actions, 'settings.users': true}, noSettings), /requiere ver/);
+});
+
+test('loadUserPermissions is company-scoped and degrades without tables', async () => {
+  const seen = [];
+  const missing = async (sql, params) => {
+    seen.push(params);
+    const e = new Error('missing'); e.code = '42P01'; throw e;
+  };
+  const loaded = await loadUserPermissions(missing,
+    {id: 'a1', company_id: 'barao', role: 'agent'});
+  assert.equal(loaded.actions['conversations.reply'], true);
+  assert.ok(seen.every(p => p[0] === 'barao' && p[1] === 'a1'));
+
+  const rows = async sql => String(sql).includes('action_permissions')
+    ? {rows: [{permission_key: 'conversations.reply', allowed: false}]}
+    : {rows: []};
+  const restricted = await loadUserPermissions(rows,
+    {id: 'a1', company_id: 'barao', role: 'agent'});
+  assert.equal(restricted.actions['conversations.reply'], false);
+});
+
+test('API wiring: 403 granular, owner cannot be restricted, audit written', () => {
+  const src = fs.readFileSync(
+    new URL('../server/index.js', import.meta.url), 'utf8');
+  assert.match(src, /USER_ACTION_PERMISSION_DENIED/);
+  assert.match(src, /Los permisos de Owner no se pueden restringir/);
+  assert.match(src, /user_permissions_updated/);
+  assert.match(src, /Solo un owner puede crear o modificar owners/);
+  assert.match(src, /authReadCache\.clear\(\)/);
+  const sql = fs.readFileSync(
+    new URL('../scripts/user-action-permissions.sql', import.meta.url), 'utf8');
+  assert.match(sql, /crm_user_action_permissions/);
+  assert.match(sql, /El usuario no pertenece a la empresa/);
+});

@@ -13,7 +13,7 @@ export async function sendgridForCompany(companyId){
  return {apiKey:process.env.SENDGRID_API_KEY||'',from:process.env.SENDGRID_FROM_EMAIL||'',replyTo:process.env.SENDGRID_REPLY_TO||''};
 }
 export function registerSendgridSettings(app,auth){
- const owner=(req,res,next)=>req.user.role==='owner'?next():res.sendStatus(403);
+ const owner=(req,res,next)=>req.user.role==='owner'||req.actionPermissions?.['settings.credentials']===true?next():res.sendStatus(403);
  const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
  app.get('/api/settings/sendgrid',auth,owner,wrap(async(req,res)=>{
   let x={rowCount:0,rows:[]};try{x=await query('SELECT from_email,reply_to FROM public.crm_sendgrid_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}

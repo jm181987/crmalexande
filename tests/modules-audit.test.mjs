@@ -132,7 +132,7 @@ test('user creation destructures area and seeds permissions both paths', () => {
 test('permissions editor returns role defaults when unconfigured', () => {
   const index = src('server/index.js');
   assert.match(index,
-    /users\/:id\/permissions'[\s\S]{0,900}resolvePermissions\(u\.rows\[0\]\.role,rows\)/);
+    /users\/:id\/permissions'[\s\S]{0,900}loadUserPermissions\(query,\{id:req\.params\.id,company_id:req\.user\.company_id,role:u\.rows\[0\]\.role\}\)/);
 });
 
 // Regression: company stock was invisible/unusable for manager/agent when

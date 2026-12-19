@@ -77,7 +77,7 @@ export function registerEvolutionInstances(app,auth){
  app.get('/api/evolution/instances',auth,safe(async(req,res)=>{const x=await query('SELECT id,name,label,status,created_at,owner_user_id FROM crm_evolution_instances WHERE company_id=$1 AND status <> \'deleted\' ORDER BY created_at DESC',[req.user.company_id]);res.json(x.rows)}));
  // Only a tenant owner may assign or unassign an instance to a user in the same company.
  app.put('/api/evolution/instances/:id/owner',auth,safe(async(req,res)=>{
-  if(req.user.role!=='owner')return res.sendStatus(403);
+  if(req.user.role!=='owner'&&req.actionPermissions?.['settings.bots']!==true)return res.sendStatus(403);
   const target=req.body?.user_id;
   if(target!==null&&(typeof target!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target)))return res.status(400).json({error:'Invalid user_id'});
   if(target!==null){
@@ -302,7 +302,7 @@ export function registerEvolutionInstances(app,auth){
   res.set('Content-Type',m.rows[0].mime);res.set('Content-Disposition','inline');res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private,no-store');res.send(m.rows[0].content);
  }));
  app.get('/api/chat-media',auth,safe(async(req,res)=>{if(req.user.role==='agent')return res.sendStatus(403);const x=await query("SELECT id,filename,mime,COALESCE(NULLIF(size_bytes,0),octet_length(content))::bigint AS size_bytes,created_at,status FROM crm_chat_media WHERE company_id=$1 ORDER BY created_at DESC LIMIT 200",[req.user.company_id]);res.json(x.rows)}));
- app.delete('/api/chat-media/:id',auth,safe(async(req,res)=>{if(!['owner','manager'].includes(req.user.role))return res.sendStatus(403);if(!mediaUuid(req.params.id))return res.sendStatus(404);const x=await query('DELETE FROM crm_chat_media WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({deleted:true})}));
+ app.delete('/api/chat-media/:id',auth,safe(async(req,res)=>{if(!['owner','manager'].includes(req.user.role)&&req.actionPermissions?.['inventory.files_manage']!==true)return res.sendStatus(403);if(!mediaUuid(req.params.id))return res.sendStatus(404);const x=await query('DELETE FROM crm_chat_media WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({deleted:true})}));
  app.post('/api/conversations/:id/media-start',auth,safe(async(req,res)=>{
   const {mime,filename}=req.body||{};if(!mediaTypes[mime])return res.status(400).json({error:'Formato no admitido'});
   const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];

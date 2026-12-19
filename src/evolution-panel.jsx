@@ -7,14 +7,14 @@ const requestDedupe=createInFlightDedupe();
 const request=(path,method='GET',body)=>String(method).toUpperCase()==='GET'&&!body?requestDedupe.run(path,()=>requestOnce(path,method,body)):requestOnce(path,method,body);
 const connected=s=>['open','connected'].includes(String(s||'').toLowerCase());
 const tone=s=>connected(s)?'online':['connecting','pending','created'].includes(String(s||'').toLowerCase())?'pending':String(s||'').startsWith('error:')?'error':'offline';
-export default function EvolutionPanel({user,error,lang='pt',readOnly=false}){
+export default function EvolutionPanel({user,error,lang='pt',readOnly=false,actionPermissions}){
  const L=(es,pt,en)=>lang==='pt'?pt:lang==='en'?en:es;
  const [users,setUsers]=useState([]),[instances,setInstances]=useState([]),[status,setStatus]=useState({}),[checked,setChecked]=useState(null),[loading,setLoading]=useState(false),[busy,setBusy]=useState(false);
  const [name,setName]=useState(''),[label,setLabel]=useState(''),[showCreate,setShowCreate]=useState(false),[expanded,setExpanded]=useState({});
  const [diagnostics,setDiagnostics]=useState({}),[sourceChecks,setSourceChecks]=useState({}),[history,setHistory]=useState({}),[qr,setQr]=useState(null),[qrInstanceId,setQrInstanceId]=useState(null),[qrUpdated,setQrUpdated]=useState(null),[qrError,setQrError]=useState('');
  const admin=!readOnly&&user.role!=='agent';
  const canConnect=user.role!=='agent';
- const canAssign=!readOnly&&(user.role==='owner'||user.role==='manager');
+ const canAssign=!readOnly&&actionPermissions?.['settings.bots']===true;
  useEffect(()=>{if(!canAssign)return;request('/users').then(setUsers).catch(e=>error(e.message))},[canAssign,error]);
  const assign=(instanceId,userId)=>run(async()=>{await request('/evolution/instances/'+instanceId+'/owner','PUT',{user_id:userId||null});await refresh()});
  const refresh=useCallback(async()=>{setLoading(true);try{const rows=await request('/evolution/instances');setInstances(rows);const results=await mapFanOut(rows,i=>request('/evolution/instances/'+i.id+'/status'),{concurrency:4,jitterMs:200});setStatus(prev=>{const next={...prev};results.forEach((r,k)=>{next[rows[k].id]=r.status==='fulfilled'?r.value.state:'error: '+String(r.reason?.message||'Sin respuesta')});return next});setChecked(new Date())}catch(e){error(e.message)}finally{setLoading(false)}},[error]);

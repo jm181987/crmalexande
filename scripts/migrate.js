@@ -7,6 +7,8 @@ async function migrate(){
  try{
   await db.query(await fs.readFile(new URL('./schema.sql',import.meta.url),'utf8'));
   await db.query(await fs.readFile(new URL('./modules.sql',import.meta.url),'utf8'));
+  await db.query(await fs.readFile(new URL('../sql/user-module-permissions.sql',import.meta.url),'utf8'));
+  await db.query(await fs.readFile(new URL('./user-action-permissions.sql',import.meta.url),'utf8'));
   await db.query(await fs.readFile(new URL('./inventory.sql',import.meta.url),'utf8'));
   await db.query(await fs.readFile(new URL('./whatsapp.sql',import.meta.url),'utf8'));
   await db.query(await fs.readFile(new URL('./inventory-waitlist.sql',import.meta.url),'utf8'));
