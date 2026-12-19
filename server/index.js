@@ -34,7 +34,7 @@ import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
-import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions} from './user-permissions.js';
+import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
 const authReadCache=createAuthCache({ttlMs:15000});
@@ -74,6 +74,11 @@ const valid=s=>typeof s==='string'&&s.trim().length>0;
 const agent=u=>u.role==='agent';
 const ownerSql=(u,column='owner_id',start=2)=>agent(u)?' AND '+column+'=$'+start:'';
 const p=u=>agent(u)?[u.company_id,u.id]:[u.company_id];
+// An agent works his own contacts AND the contacts whose chat is assigned
+// to him (assignment only sets owner_id when it was empty, so a client
+// owned by the owner would otherwise vanish from Contactos/Tareas/
+// Calendario/Oportunidades for the responsible agent).
+const contactScope=(u,alias='',start=2)=>agent(u)?' AND ('+alias+'owner_id=$'+start+' OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id='+alias+'id AND cv.company_id='+alias+'company_id AND cv.assignee_id=$'+start+'))':'';
 const cookie={httpOnly:true,sameSite:'lax',secure:process.env.COOKIE_SECURE==='true',maxAge:28800000,path:'/'};
 const auth=asyncRoute(async(req,res,next)=>{
  if(!secret)return res.status(503).json({error:'Authentication not configured'});
@@ -111,25 +116,9 @@ const auth=asyncRoute(async(req,res,next)=>{
   if(access.rowCount&&!access.rows[0].enabled)return res.status(403).json({error:'Tool disabled for this company',code:'TOOL_DISABLED',tool});
  }
  // Per-user permissions: deny unauthorized module access at the API boundary.
- const moduleFromPath=(p)=>{
-  if(p==='/api/dashboard'||p.startsWith('/api/dashboard/'))return 'dashboard';
-  if(p==='/api/company'||p.startsWith('/api/company/'))return 'settings';
-  if(/^\/api\/pipelines(?:\/|$)/.test(p))return 'opportunities';
-  if(/^\/api\/round-robin(?:\/|$)/.test(p))return 'conversations';
-  if(/^\/api\/appointments(?:\/|$)/.test(p))return 'calendar';
-  if(/^\/api\/automation-rules(?:\/|$)|^\/api\/followup(?:\/|$)/.test(p))return 'automation';
-  if(/^\/api\/campaign(?:\/|$)|^\/api\/email-campaign(?:\/|$)/.test(p))return 'campaigns';
-  if(/^\/api\/smart-lists(?:\/|$)/.test(p))return 'contacts';
-  if(/^\/api\/inventory(?:\/|$)|^\/api\/inventory-images\//.test(p))return 'inventory';
-  if(/^\/api\/evolution\//.test(p))return 'conversations';
-  if(/^\/api\/builderbot(?:\/|$)/.test(p))return 'ai';
-  for(const key of ['conversations','opportunities','contacts','calendar','tasks','ai','automation','campaigns','reviews','reports'])
-   if(p==='/api/'+key||p.startsWith('/api/'+key+'/'))return key;
-  return null;
- };
- const moduleKey=moduleFromPath(req.path);
+ const moduleKey=moduleKeyForPath(req.path,req.method);
  if(moduleKey&&req.user.role!=='owner'){
-  const action=req.method==='GET'||req.method==='HEAD'?'view':req.method==='POST'?'create':req.method==='PATCH'||req.method==='PUT'?'edit':req.method==='DELETE'?'delete':null;
+  const action=actionForRequest(req.method,req.path);
   if(action){
    // No configured rows (agent created after the one-time backfill, e.g.
    // Barão) must not lock a company member out of his own chats: role
@@ -137,8 +126,7 @@ const auth=asyncRoute(async(req,res,next)=>{
    let permissionRows=[];
    try{permissionRows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
    const {permissions}=resolvePermissions(req.user.role,permissionRows);
-   const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$|\/takeover$|\/release-ai$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
-   if(!permissionAllows(permissions,moduleKey,effectiveAction))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
+   if(!permissionAllows(permissions,moduleKey,action))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action});
   }
  }
  if(authCacheKey)authReadCache.set(authCacheKey,req.user);
@@ -184,12 +172,13 @@ app.use('/api',(req,res,next)=>{
  const read=['GET','HEAD'].includes(req.method);
  if(!read&&p==='/whatsapp-provider')return auth(req,res,()=>req.user.role==='owner'?next():platformAdmin(req,res,next));
  const protectedPath=/^\/(settings\/(sendgrid|telegram)(\/|$)|builderbot\/(settings|test|webhook-token|assistant|blacklist|webhook-events)(\/|$))/.test(p)
- || (!read && /^\/(company|branding)(\/|$)/.test(p))
  || (/^\/evolution\//.test(p) && !(/^\/evolution\/instances(?:\/[^/]+\/(?:status|connect))?$/.test(p)&&read))
- || /^\/(integrations|ai-provider|ai-settings)(\/|$)/.test(p)
  || (!read && /^\/ai\/settings(\/|$)/.test(p));
  if(!protectedPath)return next();
- return auth(req,res,()=>platformAdmin(req,res,next));
+ // Company technical configuration belongs to the company's owner/manager
+ // (route guards stay stricter for secrets); a verified global admin also
+ // passes. Agents never do.
+ return auth(req,res,()=>['owner','manager'].includes(req.user.role)?next():platformAdmin(req,res,next));
 });
 const PROTECTED_PLATFORM_EMAILS=new Set(['jorgitom18@gmail.com','admin@alexandre.com']);
 const isProtectedAccount=email=>PROTECTED_PLATFORM_EMAILS.has(String(email||'').trim().toLowerCase());
@@ -383,7 +372,7 @@ app.post('/api/platform/companies/:id/users',auth,platformAdmin,asyncRoute(async
  const {name,email,password,role='agent',agent_area,agent_secondary_areas}=req.body||{};
  if(!validUuid(req.params.id)||!valid(name)||name.trim().length>120||!valid(email)||!isValidUserEmail(email)||typeof password!=='string'||password.length<12||!['owner','manager','agent'].includes(role))return res.status(400).json({error:'Invalid user details or password under 12 characters'});
  const company=await pool.query('SELECT id FROM public.companies WHERE id=$1',[req.params.id]);if(!company.rowCount)return res.sendStatus(404);
- const r=await pool.query('INSERT INTO public.users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.params.id,name.trim(),email.trim(),await bcrypt.hash(password,12),role]);res.status(201).json(r.rows[0]);
+ let r;try{r=await pool.query('INSERT INTO public.users(company_id,name,email,password_hash,role,agent_area,agent_secondary_areas) VALUES($1,$2,lower($3),$4,$5,$6,$7) RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.params.id,name.trim(),email.trim(),await bcrypt.hash(password,12),role,role==='agent'?cleanAreaName(agent_area):null,role==='agent'?cleanAreaList(agent_secondary_areas):[]])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});r=await pool.query('INSERT INTO public.users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.params.id,name.trim(),email.trim(),await bcrypt.hash(password,12),role])}await seedDefaultPermissions(query,req.params.id,r.rows[0].id,role);res.status(201).json(r.rows[0]);
 }));
 app.patch('/api/platform/companies/:id/users/:userId',auth,platformAdmin,asyncRoute(async(req,res)=>{
  const {name,email,role,is_active,password}=req.body||{};
@@ -424,7 +413,7 @@ app.get('/api/auth/me',auth,asyncRoute(async(req,res)=>{
 }));
 app.get('/api/dashboard',auth,asyncRoute(async(req,res)=>{
  const u=req.user,scope=ownerSql(u),q=p(u);
- const r=await query('SELECT (SELECT count(*)::int FROM contacts WHERE company_id=$1'+scope+') AS leads,'
+ const r=await query('SELECT (SELECT count(*)::int FROM contacts WHERE company_id=$1'+contactScope(u)+') AS leads,'
   +"(SELECT count(*)::int FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='open'"+scope+') AS deals_n,'
   +"(SELECT coalesce(sum(value),0)::float FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='open'"+scope+') AS deals_amount,'
   +"(SELECT coalesce(sum(value),0)::float FROM opportunities WHERE company_id=$1 AND deleted_at IS NULL AND status='won'"+scope+') AS won,'
@@ -655,8 +644,11 @@ app.get('/api/me/permissions',auth,asyncRoute(async(req,res)=>{
 app.get('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
  const u=await query('SELECT role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
  if(!u.rowCount)return res.sendStatus(404);
- const r=await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.params.id]);
- res.json({role:u.rows[0].role,permissions:Object.fromEntries(r.rows.map(x=>[x.module_key,{view:x.can_view,create:x.can_create,edit:x.can_edit,delete:x.can_delete}]))});
+ let rows=[];try{rows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.params.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ // Unconfigured user: the editor must show the role defaults he actually
+ // has, not an empty matrix that saving would turn into a full lockout.
+ const {permissions,configured}=resolvePermissions(u.rows[0].role,rows);
+ res.json({role:u.rows[0].role,permissions,configured});
 }));
 app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
  const u=await query('SELECT role FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
@@ -682,7 +674,7 @@ app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
 }));
 app.get('/api/users',auth,asyncRoute(async(req,res)=>{try{const r=await query('SELECT id,name,email,role,agent_area,agent_secondary_areas FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);return res.json(r.rows)}catch(e){if(e?.code!=='42703')throw e;const r=await query('SELECT id,name,email,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);res.json(r.rows)}}));
 app.post('/api/users',auth,owner,asyncRoute(async(req,res)=>{
- const {name,email,password,role='agent'}=req.body||{};
+ const {name,email,password,role='agent',agent_area,agent_secondary_areas}=req.body||{};
  if(!valid(name)||name.trim().length>120)return res.status(400).json({error:'Ingresá un nombre válido (máximo 120 caracteres)'});
  if(!valid(email)||email.trim().length>254||!isValidUserEmail(email))return res.status(400).json({error:'Ingresá un correo electrónico válido'});
  if(typeof password!=='string'||password.length<12)return res.status(400).json({error:'La contraseña debe tener al menos 12 caracteres'});
@@ -727,7 +719,7 @@ app.delete('/api/smart-lists/:id',auth,manager,asyncRoute(async(req,res)=>{
 }));
 app.get('/api/contacts',auth,asyncRoute(async(req,res)=>{
  const u=req.user,par=p(u),search=String(req.query.search||'').slice(0,100);
- const r=await query('SELECT * FROM contacts WHERE company_id=$1'+ownerSql(u)+' AND (name ILIKE $'+(par.length+1)+" OR coalesce(email,'') ILIKE $"+(par.length+1)+" OR coalesce(phone,'') ILIKE $"+(par.length+1)+') ORDER BY created_at DESC LIMIT 250',[...par,'%'+search+'%']);
+ const r=await query('SELECT * FROM contacts WHERE company_id=$1'+contactScope(u)+' AND (name ILIKE $'+(par.length+1)+" OR coalesce(email,'') ILIKE $"+(par.length+1)+" OR coalesce(phone,'') ILIKE $"+(par.length+1)+') ORDER BY created_at DESC LIMIT 250',[...par,'%'+search+'%']);
  res.json(r.rows);
 }));
 app.post('/api/contacts',auth,asyncRoute(async(req,res)=>{
@@ -792,7 +784,7 @@ app.patch('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{
  const pars=[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])];
  const values=keys.map(k=>k==='custom_fields'?JSON.stringify(req.body[k]):req.body[k]);
  const sets=keys.map((k,i)=>k+'=$'+(pars.length+i+1)).join(',');
- const r=await query('UPDATE contacts SET '+sets+',updated_at=now() WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',3)+' RETURNING *',[...pars,...values]);
+ const r=await query('UPDATE contacts SET '+sets+',updated_at=now() WHERE id=$1 AND company_id=$2'+contactScope(req.user,'',3)+' RETURNING *',[...pars,...values]);
  if(!r.rowCount)return res.status(404).json({error:'Contact not found'});res.json(r.rows[0]);
 }));
 app.get('/api/pipelines',auth,asyncRoute(async(req,res)=>{
@@ -836,7 +828,7 @@ app.put('/api/opportunities/followup-settings',auth,manager,asyncRoute(async(req
  res.json({enabled,days});
 }));
 app.get('/api/opportunities',auth,asyncRoute(async(req,res)=>{
- const r=await query('SELECT o.*,c.name AS contact_name,c.phone AS contact_phone,c.email AS contact_email,c.source AS contact_source,c.tags AS contact_tags,c.notes AS contact_notes,(SELECT max(m.created_at) FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id AND m.direction IN (\'inbound\',\'outbound\')) AS last_contact_at FROM opportunities o JOIN contacts c ON c.id=o.contact_id AND c.company_id=o.company_id WHERE o.company_id=$1 AND o.deleted_at IS NULL'+ownerSql(req.user,'o.owner_id')+' ORDER BY o.created_at DESC LIMIT 500',p(req.user));res.json(r.rows);
+ const r=await query('SELECT o.*,c.name AS contact_name,c.phone AS contact_phone,c.email AS contact_email,c.source AS contact_source,c.tags AS contact_tags,c.notes AS contact_notes,(SELECT max(m.created_at) FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id AND m.direction IN (\'inbound\',\'outbound\')) AS last_contact_at FROM opportunities o JOIN contacts c ON c.id=o.contact_id AND c.company_id=o.company_id WHERE o.company_id=$1 AND o.deleted_at IS NULL'+(agent(req.user)?' AND (o.owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=o.contact_id AND cv.company_id=o.company_id AND cv.assignee_id=$2))':'')+' ORDER BY o.created_at DESC LIMIT 500',p(req.user));res.json(r.rows);
 }));
 // Bulk add existing contacts to a pipeline stage; never duplicate a contact or an existing deal in that pipeline.
 app.post('/api/opportunities/bulk-from-contacts',auth,asyncRoute(async(req,res)=>{
@@ -845,7 +837,7 @@ app.post('/api/opportunities/bulk-from-contacts',auth,asyncRoute(async(req,res)=
  const stage=await query('SELECT s.status FROM stages s JOIN pipelines p ON p.id=s.pipeline_id WHERE s.id=$1 AND s.pipeline_id=$2 AND p.company_id=$3',[stage_id,pipeline_id,req.user.company_id]);
  if(!stage.rowCount)return res.status(400).json({error:'Invalid pipeline stage'});
  const args=[req.user.company_id,pipeline_id,stage_id,req.user.id,stage.rows[0].status,contact_ids];
- const scope=agent(req.user)?' AND c.owner_id=$4':'';
+ const scope=contactScope(req.user,'c.',4);
  const sql=`INSERT INTO opportunities(company_id,pipeline_id,stage_id,contact_id,owner_id,title,value,status)
  SELECT $1,$2,$3,c.id,$4,c.name,0,$5 FROM contacts c
  WHERE c.company_id=$1 AND c.id=ANY($6::uuid[])${scope}
@@ -857,7 +849,7 @@ app.post('/api/opportunities/bulk-from-contacts',auth,asyncRoute(async(req,res)=
 app.post('/api/opportunities',auth,asyncRoute(async(req,res)=>{
  const {contact_id,pipeline_id,stage_id,title,value=0}=req.body;
  if(!valid(title)||!Number.isFinite(Number(value))||Number(value)<0)return res.status(400).json({error:'Invalid opportunity'});
- const par=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+ownerSql(req.user)+' AND id=$'+(par.length+1),[...par,contact_id]);
+ const par=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(par.length+1),[...par,contact_id]);
  const stage=await query('SELECT s.status FROM stages s JOIN pipelines p ON p.id=s.pipeline_id WHERE s.id=$1 AND s.pipeline_id=$2 AND p.company_id=$3',[stage_id,pipeline_id,req.user.company_id]);
  if(!contact.rowCount||!stage.rowCount)return res.status(400).json({error:'Invalid contact or pipeline stage'});
  const r=await query('INSERT INTO opportunities(company_id,pipeline_id,stage_id,contact_id,owner_id,title,value,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[req.user.company_id,pipeline_id,stage_id,contact_id,req.user.id,title.trim(),value,stage.rows[0].status]);void notifyTelegram(req.user.company_id,'new_opportunity','Oportunidad: '+r.rows[0].title+' · Valor: '+r.rows[0].value+' · Creada por: '+req.user.name);res.status(201).json(r.rows[0]);
@@ -866,11 +858,11 @@ app.patch('/api/opportunities/:id',auth,asyncRoute(async(req,res)=>{
  const {title,value,contact_id}=req.body||{};
  if(!valid(title)||title.trim().length>200||!Number.isFinite(Number(value))||Number(value)<0||Number(value)>999999999999)return res.status(400).json({error:'Invalid opportunity'});
  const contact=await query('SELECT id FROM contacts WHERE company_id=$1 AND id=$2',[req.user.company_id,contact_id]);if(!contact.rowCount)return res.status(400).json({error:'Invalid contact'});
- const r=await query('UPDATE opportunities SET title=$3,value=$4,contact_id=$5,updated_at=now() WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL'+ownerSql(req.user,'owner_id',6)+' RETURNING *',[req.params.id,req.user.company_id,title.trim(),Number(value),contact_id,...(agent(req.user)?[req.user.id]:[])]);
+ const r=await query('UPDATE opportunities SET title=$3,value=$4,contact_id=$5,updated_at=now() WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL'+(agent(req.user)?' AND (owner_id=$6 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=opportunities.contact_id AND cv.company_id=opportunities.company_id AND cv.assignee_id=$6))':'')+' RETURNING *',[req.params.id,req.user.company_id,title.trim(),Number(value),contact_id,...(agent(req.user)?[req.user.id]:[])]);
  if(!r.rowCount)return res.sendStatus(404);res.json(r.rows[0]);
 }));
 app.delete('/api/opportunities/:id',auth,asyncRoute(async(req,res)=>{
- const r=await query('UPDATE opportunities SET deleted_at=now(),updated_at=now() WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL'+ownerSql(req.user,'owner_id',3)+' RETURNING id',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);
+ const r=await query('UPDATE opportunities SET deleted_at=now(),updated_at=now() WHERE id=$1 AND company_id=$2 AND deleted_at IS NULL'+(agent(req.user)?' AND (owner_id=$3 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=opportunities.contact_id AND cv.company_id=opportunities.company_id AND cv.assignee_id=$3))':'')+' RETURNING id',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);
  if(!r.rowCount)return res.sendStatus(404);res.json({ok:true});
 }));
 app.patch('/api/opportunities/:id/stage',auth,asyncRoute(async(req,res)=>{
@@ -879,7 +871,7 @@ app.patch('/api/opportunities/:id/stage',auth,asyncRoute(async(req,res)=>{
  if(!stage.rowCount)return res.status(400).json({error:'Invalid stage'});
  const status=stage.rows[0].status;if(status==='lost'&&!valid(lost_reason))return res.status(400).json({error:'Loss reason required'});
  const args=[req.params.id,req.user.company_id,stage_id,status,status==='lost'?lost_reason:null,...(agent(req.user)?[req.user.id]:[])];
- const r=await query('UPDATE opportunities SET stage_id=$3,status=$4,lost_reason=$5,updated_at=now() WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',6)+' RETURNING *',args);
+ const r=await query('UPDATE opportunities SET stage_id=$3,status=$4,lost_reason=$5,updated_at=now() WHERE id=$1 AND company_id=$2'+(agent(req.user)?' AND (owner_id=$6 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=opportunities.contact_id AND cv.company_id=opportunities.company_id AND cv.assignee_id=$6))':'')+' RETURNING *',args);
  if(!r.rowCount)return res.status(404).json({error:'Opportunity not found'});res.json(r.rows[0]);
 }));
 app.get('/api/conversations',auth,asyncRoute(async(req,res)=>{res.json(await conversationListRows(req.user,query));}));
@@ -934,7 +926,7 @@ app.post('/api/conversations/:id/read',auth,asyncRoute(async(req,res)=>{
  res.json(r.rows[0]);
 }));
 app.post('/api/conversations',auth,asyncRoute(async(req,res)=>{
- const par=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+ownerSql(req.user)+' AND id=$'+(par.length+1),[...par,req.body.contact_id]);
+ const par=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(par.length+1),[...par,req.body.contact_id]);
  if(!contact.rowCount)return res.status(404).json({error:'Contact not found'});
  const r=await query('INSERT INTO conversations(company_id,contact_id,assignee_id,channel) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,req.body.contact_id,req.user.id,'internal']);res.status(201).json(r.rows[0]);
 }));
@@ -955,25 +947,33 @@ app.post('/api/conversations/:id/messages',auth,asyncRoute(async(req,res)=>{
 app.get('/api/tasks',auth,asyncRoute(async(req,res)=>{const r=await query('SELECT t.*,c.name AS contact_name FROM tasks t LEFT JOIN contacts c ON c.id=t.contact_id WHERE t.company_id=$1'+ownerSql(req.user,'t.owner_id')+' ORDER BY t.completed,t.due_at NULLS LAST LIMIT 250',p(req.user));res.json(r.rows);}));
 app.post('/api/tasks',auth,asyncRoute(async(req,res)=>{
  const {title,contact_id,due_at}=req.body;if(!valid(title))return res.status(400).json({error:'Title required'});
- if(contact_id){const pa=p(req.user),c=await query('SELECT id FROM contacts WHERE company_id=$1'+ownerSql(req.user)+' AND id=$'+(pa.length+1),[...pa,contact_id]);if(!c.rowCount)return res.status(403).json({error:'Contact unavailable'});}
+ if(contact_id){const pa=p(req.user),c=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(pa.length+1),[...pa,contact_id]);if(!c.rowCount)return res.status(403).json({error:'Contact unavailable'});}
  const r=await query('INSERT INTO tasks(company_id,contact_id,owner_id,title,due_at) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.user.company_id,contact_id||null,req.user.id,title.trim(),due_at||null]);res.status(201).json(r.rows[0]);
 }));
 app.patch('/api/tasks/:id',auth,asyncRoute(async(req,res)=>{
- const r=await query('UPDATE tasks SET completed=$3 WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',4)+' RETURNING *',[req.params.id,req.user.company_id,req.body.completed===true,...(agent(req.user)?[req.user.id]:[])]);
+ const {title,due_at,completed,contact_id}=req.body||{};
+ if(title!==undefined&&!valid(title))return res.status(400).json({error:'Title required'});
+ if(due_at!==undefined&&due_at!==null&&!Number.isFinite(Date.parse(due_at)))return res.status(400).json({error:'Invalid due date'});
+ if(contact_id){const pa=p(req.user),c=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(pa.length+1),[...pa,contact_id]);if(!c.rowCount)return res.status(403).json({error:'Contact unavailable'});}
+ const r=await query('UPDATE tasks SET title=COALESCE($3,title),due_at=CASE WHEN $7 THEN $4 ELSE due_at END,completed=CASE WHEN $8 THEN $5 ELSE completed END,contact_id=CASE WHEN $9 THEN $6 ELSE contact_id END WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',10)+' RETURNING *',[req.params.id,req.user.company_id,title?.trim()||null,due_at||null,completed===true,contact_id||null,due_at!==undefined,completed!==undefined,contact_id!==undefined,...(agent(req.user)?[req.user.id]:[])]);
  if(!r.rowCount)return res.status(404).json({error:'Task not found'});res.json(r.rows[0]);
+}));
+app.delete('/api/tasks/:id',auth,asyncRoute(async(req,res)=>{
+ const r=await query('DELETE FROM tasks WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',3)+' RETURNING id',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);
+ if(!r.rowCount)return res.status(404).json({error:'Task not found'});res.json({ok:true});
 }));
 app.get('/api/appointments',auth,asyncRoute(async(req,res)=>{const r=await query('SELECT a.*,c.name AS contact_name FROM appointments a LEFT JOIN contacts c ON c.id=a.contact_id WHERE a.company_id=$1'+ownerSql(req.user,'a.owner_id')+' ORDER BY a.start_at LIMIT 250',p(req.user));res.json(r.rows);}));
 app.get('/api/appointments/:id/reminders',auth,asyncRoute(async(req,res)=>{
  const appointment=await query('SELECT id,title,start_at,company_id FROM appointments WHERE company_id=$1 AND id=$2'+ownerSql(req.user,'owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);
  if(!appointment.rowCount)return res.status(404).json({error:'Appointment not found'});
  const sql="SELECT 'client' AS recipient,offset_minutes,status,due_at,sent_at,error_code,external_id FROM public.crm_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 UNION ALL SELECT 'commercial' AS recipient,offset_minutes,status,due_at,sent_at,error_code,external_id FROM public.crm_internal_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 ORDER BY due_at,recipient";
- const result=await query(sql,[req.user.company_id,req.params.id]);
- res.json({appointment:appointment.rows[0],reminders:result.rows});
+ let reminders=[];try{reminders=(await query(sql,[req.user.company_id,req.params.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ res.json({appointment:appointment.rows[0],reminders});
 }));
 app.post('/api/appointments',auth,asyncRoute(async(req,res)=>{
  const {title,contact_id,start_at,end_at,whatsapp_reminders=false,internal_reminders=true}=req.body;
  if(!valid(title)||!start_at||!end_at||!Number.isFinite(Date.parse(start_at))||!Number.isFinite(Date.parse(end_at))||new Date(start_at)>=new Date(end_at))return res.status(400).json({error:'Invalid appointment'});
- if(contact_id){const pa=p(req.user),c=await query('SELECT id FROM contacts WHERE company_id=$1'+ownerSql(req.user)+' AND id=$'+(pa.length+1),[...pa,contact_id]);if(!c.rowCount)return res.status(403).json({error:'Contact unavailable'});}
+ if(contact_id){const pa=p(req.user),c=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(pa.length+1),[...pa,contact_id]);if(!c.rowCount)return res.status(403).json({error:'Contact unavailable'});}
  if(whatsapp_reminders){
   if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED!=='true')return res.status(503).json({error:'Appointment reminders are not enabled'});
   if(!contact_id)return res.status(400).json({error:'Contact required for client reminders'});
@@ -992,7 +992,7 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  if(!valid(title)||!start_at||!end_at||!Number.isFinite(Date.parse(start_at))||!Number.isFinite(Date.parse(end_at))||new Date(start_at)>=new Date(end_at))return res.status(400).json({error:'Invalid appointment'});
  const existing=await query('SELECT * FROM appointments WHERE company_id=$1 AND id=$2'+ownerSql(req.user,'owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);
  if(!existing.rowCount)return res.status(404).json({error:'Appointment not found'});
- if(contact_id){const cp=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+ownerSql(req.user)+' AND id=$'+(cp.length+1),[...cp,contact_id]);if(!contact.rowCount)return res.status(403).json({error:'Contact unavailable'});}
+ if(contact_id){const cp=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(cp.length+1),[...cp,contact_id]);if(!contact.rowCount)return res.status(403).json({error:'Contact unavailable'});}
  if(whatsapp_reminders){
   if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED!=='true')return res.status(503).json({error:'Appointment reminders are not enabled'});
   if(!contact_id)return res.status(400).json({error:'Contact required for client reminders'});
@@ -1002,8 +1002,7 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND id<>$3 AND status='scheduled' AND start_at<$5 AND end_at>$4 LIMIT 1",[req.user.company_id,existing.rows[0].owner_id,req.params.id,start_at,end_at]);
  if(conflict.rowCount)return res.status(409).json({error:'Time conflict'});
  const updated=await query('UPDATE appointments SET title=$3,contact_id=$4,start_at=$5,end_at=$6 WHERE company_id=$1 AND id=$2 RETURNING *',[req.user.company_id,req.params.id,title.trim(),contact_id||null,start_at,end_at]);
- await query("DELETE FROM public.crm_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 AND status IN ('pending','failed','skipped')",[req.user.company_id,req.params.id]);
- await query("DELETE FROM public.crm_internal_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 AND status IN ('pending','failed','skipped')",[req.user.company_id,req.params.id]);
+ for(const t of ['crm_appointment_reminders','crm_internal_appointment_reminders']){try{await query('DELETE FROM public.'+t+" WHERE company_id=$1 AND appointment_id=$2 AND status IN ('pending','failed','skipped')",[req.user.company_id,req.params.id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}}
  if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED==='true'){
   if(internal_reminders!==false)await queueInternalAppointmentReminders(updated.rows[0]);
   if(whatsapp_reminders)await queueAppointmentReminders(updated.rows[0]);
@@ -1013,8 +1012,7 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
 app.delete('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  const existing=await query('SELECT id FROM appointments WHERE company_id=$1 AND id=$2'+ownerSql(req.user,'owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);
  if(!existing.rowCount)return res.status(404).json({error:'Appointment not found'});
- await query('DELETE FROM public.crm_appointment_reminders WHERE company_id=$1 AND appointment_id=$2',[req.user.company_id,req.params.id]);
- await query('DELETE FROM public.crm_internal_appointment_reminders WHERE company_id=$1 AND appointment_id=$2',[req.user.company_id,req.params.id]);
+ for(const t of ['crm_appointment_reminders','crm_internal_appointment_reminders']){try{await query('DELETE FROM public.'+t+' WHERE company_id=$1 AND appointment_id=$2',[req.user.company_id,req.params.id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}}
  await query('DELETE FROM appointments WHERE company_id=$1 AND id=$2',[req.user.company_id,req.params.id]);
  res.json({ok:true});
 }));

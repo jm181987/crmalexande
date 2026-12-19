@@ -37,10 +37,14 @@ export function defaultPermissionsForRole(role) {
     return out;
   }
   if (role === 'agent') {
-    // An agent works his assigned chats and the day-to-day modules.
-    // No settings/campaigns/automation/reviews administration.
+    // An agent works his assigned chats and the day-to-day modules,
+    // including asking his own contacts for a review (the reviews route
+    // is agent-scoped by design). No settings/campaigns/automation
+    // administration.
     for (const k of ['dashboard', 'conversations', 'contacts',
-      'opportunities', 'calendar', 'tasks', 'inventory']) out[k] = use();
+      'opportunities', 'calendar', 'tasks', 'inventory', 'reviews']) {
+      out[k] = use();
+    }
     out.ai = {view: true, create: false, edit: true, delete: false};
     out.reports = viewOnly();
     return out;
@@ -66,6 +70,78 @@ export function resolvePermissions(role, rows = []) {
     };
   }
   return {permissions, configured: true};
+}
+
+// Which permission module guards an API path. Null = no module check
+// (the route's own guard decides: auth/me, users list for selectors,
+// platform administration, KNJ config owner/global-admin guard, ...).
+// Every visible CRM module must map here, or a configured restriction
+// silently does nothing and an agent default silently blocks a module
+// the menu shows.
+export function moduleKeyForPath(path, method = 'GET') {
+  const p = String(path || '');
+  const read = method === 'GET' || method === 'HEAD';
+  // Company identity/tools are read by the app shell for every member;
+  // only changing them is settings.
+  if (p === '/api/company/tools') return null;
+  if (p === '/api/company') return read ? null : 'settings';
+  if (p === '/api/dashboard/whatsapp-incoming') return 'conversations';
+  if (p === '/api/dashboard' || p.startsWith('/api/dashboard/')) {
+    return 'dashboard';
+  }
+  if (/^\/api\/(settings|integrations|knjpro)(?:\/|$)/.test(p)) {
+    return 'settings';
+  }
+  if (/^\/api\/(ai-provider|ai-settings|knowledge)(?:\/|$)/.test(p)) {
+    return 'ai';
+  }
+  if (/^\/api\/branding(?:\/|$)/.test(p)) return read ? null : 'settings';
+  if (/^\/api\/pipelines(?:\/|$)/.test(p)) return 'opportunities';
+  if (/^\/api\/(round-robin|agent-areas)(?:\/|$)/.test(p)) {
+    return 'conversations';
+  }
+  if (/^\/api\/appointments(?:\/|$)/.test(p)) return 'calendar';
+  if (/^\/api\/(automation-rules|followup)(?:\/|$)/.test(p)) {
+    return 'automation';
+  }
+  if (/^\/api\/campaign-consents(?:\/|$)/.test(p)) return 'contacts';
+  if (/^\/api\/(campaign|campaigns|email-campaign|email-images|quote-followups)(?:\/|$)/.test(p)) {
+    return 'campaigns';
+  }
+  if (/^\/api\/smart-lists(?:\/|$)/.test(p)) return 'contacts';
+  if (/^\/api\/inventory(?:\/|$)|^\/api\/inventory-images\//.test(p)) {
+    return 'inventory';
+  }
+  if (/^\/api\/(evolution|chat-media|whatsapp)(?:\/|$)/.test(p)) {
+    return 'conversations';
+  }
+  if (/^\/api\/builderbot(?:\/|$)/.test(p)) return 'ai';
+  for (const key of ['conversations', 'opportunities', 'contacts',
+    'calendar', 'tasks', 'ai', 'automation', 'campaigns', 'reviews',
+    'reports']) {
+    if (p === '/api/' + key || p.startsWith('/api/' + key + '/')) return key;
+  }
+  return null;
+}
+
+// Which permission action a request needs. POST is "create" by default,
+// but action-style POSTs on an existing record (send a message, mark
+// read, pause a campaign, ask the AI for a draft) are edits: an agent
+// with edit-but-not-create must still work his chats.
+export function actionForRequest(method, path) {
+  const p = String(path || '');
+  if (method === 'GET' || method === 'HEAD') return 'view';
+  if (method === 'PATCH' || method === 'PUT') return 'edit';
+  if (method === 'DELETE') return 'delete';
+  if (method !== 'POST') return null;
+  if (/^\/api\/conversations\/[^/]+\/(read|messages|knjpro-send|knjpro-sync|builderbot-send|evolution-send|evolution-media|whatsapp-send|inventory-send|media-start|takeover|release-ai)$/.test(p) ||
+      /^\/api\/conversations\/[^/]+\/(knjpro-media-finish|media-chunk|media-finish)\//.test(p) ||
+      p === '/api/ai/draft' ||
+      /^\/api\/campaigns\/[^/]+\/(pause|prepare|prepare-email)$/.test(p) ||
+      p === '/api/builderbot/templates/send') {
+    return 'edit';
+  }
+  return 'create';
 }
 
 export function permissionAllows(permissions, moduleKey, action) {

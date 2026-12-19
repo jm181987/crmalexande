@@ -7,8 +7,8 @@ const words={
 };
 const empty={title:'',url:'',content:''};
 const api=async(path,method='GET',body)=>{const r=await fetch('/api'+path,{method,credentials:'include',headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Request failed');return d};
-export default function KnowledgeManager({lang='es',user,entries=[],refresh,error}){
- const t=words[lang]||words.es,editable=user.role==='owner'||user.role==='manager';
+export default function KnowledgeManager({lang='es',user,entries=[],refresh,error,permissions}){
+ const t=words[lang]||words.es,editable=user.role==='owner'||permissions?.edit===true||permissions?.create===true;
  const [form,setForm]=useState(empty),[id,setId]=useState(null),[busy,setBusy]=useState(false),[question,setQuestion]=useState(''),[answer,setAnswer]=useState('');
  const start=x=>{setId(x.id);setForm({title:x.title||'',url:x.url||'',content:x.content||''});setQuestion('');setAnswer('')};
  const cancel=()=>{setId(null);setForm(empty);setQuestion('');setAnswer('')};
