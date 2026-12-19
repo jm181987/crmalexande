@@ -8,7 +8,7 @@ const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const automationQuery=async(fn)=>{try{return await fn()}catch(e){if(!isMissingSchema(e))throw e;if(await ensureFollowupSchema(query)){try{return await fn()}catch(e2){if(!isMissingSchema(e2))throw e2}}throw Object.assign(new Error(FOLLOWUP_SQL_HINT),{status:503,code:'FOLLOWUP_SQL_PENDING'})}};
 const automationRoute=fn=>safe(async(req,res)=>{try{await fn(req,res)}catch(e){if(e?.status===503)return res.status(503).json({error:e.message,code:e.code});throw e}});
 const valid=s=>typeof s==='string'&&s.trim().length>0;
-const permitted=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.status(403).json({error:'Forbidden'});
+const permittedFor=key=>(req,res,next)=>['owner','manager'].includes(req.user.role)||req.actionPermissions?.[key]===true?next():res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:key});
 export function registerModuleRoutes(app,auth){
  const r=Router();r.use(auth);
  r.get('/reports',safe(async(req,res)=>{
@@ -38,14 +38,14 @@ export function registerModuleRoutes(app,auth){
  r.post('/campaigns',safe(async(req,res)=>{const {name,channel='whatsapp',content='',template_name=null}=req.body;if(!valid(name)||!['whatsapp','email','sms'].includes(channel)||typeof content!=='string'||content.length>10000||(channel==='email'&&/^\s*</.test(content)&&(/<\s*(script|iframe|object|embed|form|svg|meta|base)\b/i.test(content)||/\bon[a-z]+\s*=/i.test(content)||/javascript\s*:/i.test(content))))return res.status(400).json({error:'Invalid or unsafe campaign HTML'});const x=await query('INSERT INTO crm_campaigns(company_id,name,channel,content,template_name) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.user.company_id,name.trim(),channel,content,template_name]);res.status(201).json(x.rows[0])}));
  r.delete('/campaigns/:id',safe(async(req,res)=>{try{const x=await query('DELETE FROM crm_campaigns WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({ok:true})}catch(e){if(e?.code==='23503')return res.status(409).json({error:'La campaña tiene envíos registrados; pausala en vez de eliminarla'});throw e}}));
  r.get('/integrations',safe(async(req,res)=>{try{const x=await query('SELECT provider,status,config,updated_at FROM crm_integrations WHERE company_id=$1 ORDER BY provider',[req.user.company_id]);res.json(x.rows)}catch(e){if(e?.code==='42P01')return res.json([]);throw e}}));
- r.post('/integrations',permitted,safe(async(req,res)=>{const {provider,config={}}=req.body;if(!['whatsapp','instagram','messenger','email','sms','google_calendar','outlook_calendar','meta_ads','google_ads','google_reviews'].includes(provider)||!config||typeof config!=='object'||Array.isArray(config)||Object.keys(config).some(k=>/secret|token|password|key/i.test(k)))return res.status(400).json({error:'Invalid provider or secret configuration'});const x=await query("INSERT INTO crm_integrations(company_id,provider,status,config) VALUES($1,$2,'disconnected',$3) ON CONFLICT(company_id,provider) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING provider,status,config",[req.user.company_id,provider,JSON.stringify(config)]);res.json(x.rows[0])}));
+ r.post('/integrations',permittedFor('settings.integrations'),safe(async(req,res)=>{const {provider,config={}}=req.body;if(!['whatsapp','instagram','messenger','email','sms','google_calendar','outlook_calendar','meta_ads','google_ads','google_reviews'].includes(provider)||!config||typeof config!=='object'||Array.isArray(config)||Object.keys(config).some(k=>/secret|token|password|key/i.test(k)))return res.status(400).json({error:'Invalid provider or secret configuration'});const x=await query("INSERT INTO crm_integrations(company_id,provider,status,config) VALUES($1,$2,'disconnected',$3) ON CONFLICT(company_id,provider) DO UPDATE SET config=EXCLUDED.config,updated_at=now() RETURNING provider,status,config",[req.user.company_id,provider,JSON.stringify(config)]);res.json(x.rows[0])}));
  r.get('/ai-provider',safe(async(req,res)=>{
   const result=await query("SELECT status,config,updated_at FROM crm_integrations WHERE company_id=$1 AND provider='ai_reception_cloud'",[req.user.company_id]);
   const row=result.rows[0];
   const config=row?.config||{};
   res.json({status:row?.status||'disconnected',workspace_id:config.workspace_id||'',bot_id:config.bot_id||'',connection_strategy:'preserve_evolution',qr_owner:'evolution',automatic_replies:false,session_sharing_verified:false,updated_at:row?.updated_at||null});
  }));
- r.put('/ai-provider',permitted,safe(async(req,res)=>{
+ r.put('/ai-provider',permittedFor('ai.configure'),safe(async(req,res)=>{
   const {workspace_id='',bot_id=''}=req.body||{};
   if(typeof workspace_id!=='string'||typeof bot_id!=='string'||workspace_id.length>120||bot_id.length>120||!/^[-_a-zA-Z0-9]*$/.test(workspace_id)||!/^[-_a-zA-Z0-9]*$/.test(bot_id))return res.status(400).json({error:'Invalid BuilderBot identifiers'});
   const config={workspace_id:workspace_id.trim(),bot_id:bot_id.trim(),connection_strategy:'preserve_evolution'};
@@ -53,17 +53,17 @@ export function registerModuleRoutes(app,auth){
   res.json({status:'disconnected',...config,qr_owner:'evolution',automatic_replies:false,session_sharing_verified:false});
  }));
  r.get('/ai-settings',safe(async(req,res)=>{try{const x=await query('SELECT * FROM crm_ai_settings WHERE company_id=$1',[req.user.company_id]);res.json(x.rows[0]||{mode:'off',instructions:'',handoff_enabled:true})}catch(e){if(e?.code==='42P01'||e?.code==='42703')return res.json({mode:'off',instructions:'',handoff_enabled:true});throw e}}));
- r.put('/ai-settings',permitted,safe(async(req,res)=>{const {mode='off',instructions='',handoff_enabled=true}=req.body;if(!['off','suggest','auto'].includes(mode)||typeof instructions!=='string'||instructions.length>10000||typeof handoff_enabled!=='boolean')return res.status(400).json({error:'Invalid settings'});const x=await query('INSERT INTO crm_ai_settings(company_id,mode,instructions,handoff_enabled) VALUES($1,$2,$3,$4) ON CONFLICT(company_id) DO UPDATE SET mode=EXCLUDED.mode,instructions=EXCLUDED.instructions,handoff_enabled=EXCLUDED.handoff_enabled,updated_at=now() RETURNING *',[req.user.company_id,mode,instructions,handoff_enabled]);res.json(x.rows[0])}));
+ r.put('/ai-settings',permittedFor('ai.configure'),safe(async(req,res)=>{const {mode='off',instructions='',handoff_enabled=true}=req.body;if(!['off','suggest','auto'].includes(mode)||typeof instructions!=='string'||instructions.length>10000||typeof handoff_enabled!=='boolean')return res.status(400).json({error:'Invalid settings'});const x=await query('INSERT INTO crm_ai_settings(company_id,mode,instructions,handoff_enabled) VALUES($1,$2,$3,$4) ON CONFLICT(company_id) DO UPDATE SET mode=EXCLUDED.mode,instructions=EXCLUDED.instructions,handoff_enabled=EXCLUDED.handoff_enabled,updated_at=now() RETURNING *',[req.user.company_id,mode,instructions,handoff_enabled]);res.json(x.rows[0])}));
  r.get('/knowledge',safe(async(req,res)=>{try{const x=await query('SELECT * FROM crm_knowledge WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]);res.json(x.rows)}catch(e){if(e?.code==='42P01')return res.json([]);throw e}}));
- r.post('/knowledge',permitted,safe(async(req,res)=>{const {title,url=null,content=''}=req.body;if(!valid(title)||typeof content!=='string'||content.length>50000||(url&&(!/^https:\/\//.test(url)||url.length>2000)))return res.status(400).json({error:'Invalid document'});const x=await query('INSERT INTO crm_knowledge(company_id,title,url,content) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,title.trim(),url,content]);res.status(201).json(x.rows[0])}));
- r.put('/knowledge/:id',permitted,safe(async(req,res)=>{
+ r.post('/knowledge',permittedFor('ai.knowledge_manage'),safe(async(req,res)=>{const {title,url=null,content=''}=req.body;if(!valid(title)||typeof content!=='string'||content.length>50000||(url&&(!/^https:\/\//.test(url)||url.length>2000)))return res.status(400).json({error:'Invalid document'});const x=await query('INSERT INTO crm_knowledge(company_id,title,url,content) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,title.trim(),url,content]);res.status(201).json(x.rows[0])}));
+ r.put('/knowledge/:id',permittedFor('ai.knowledge_manage'),safe(async(req,res)=>{
   const {title,url=null,content=''}=req.body||{};
   if(!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(req.params.id)||!valid(title)||title.length>180||typeof content!=='string'||content.length>50000||(url&&(typeof url!=='string'||!/^https:\/\//.test(url)||url.length>2000)))return res.status(400).json({error:'Invalid document'});
   const x=await query('UPDATE crm_knowledge SET title=$3,url=$4,content=$5 WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,title.trim(),url,content]);
   if(!x.rowCount)return res.sendStatus(404);
   res.json(x.rows[0]);
  }));
- r.delete('/knowledge/:id',permitted,safe(async(req,res)=>{
+ r.delete('/knowledge/:id',permittedFor('ai.knowledge_manage'),safe(async(req,res)=>{
   if(!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(req.params.id))return res.sendStatus(400);
   const x=await query('DELETE FROM crm_knowledge WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);
   if(!x.rowCount)return res.sendStatus(404);

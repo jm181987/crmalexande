@@ -6,7 +6,7 @@ import {isIP} from 'node:net';
 import {selectedWhatsappProvider,sendKnjproMedia,markKnjproAiPausedLocal,insertKnjproOutboundMessage} from './knjpro-messaging.js';
 import {normalizeKnjproPhone} from './knjpro.js';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
-const editor=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.status(403).json({error:'Only managers may modify inventory'});
+const editor=(req,res,next)=>['owner','manager'].includes(req.user.role)||req.actionPermissions?.['inventory.waitlist_manage']===true||req.permissions?.inventory?.delete===true?next():res.status(403).json({error:'Only managers may modify inventory'});
 const kinds=['product','vehicle','property','service'],statuses=['available','reserved','sold','inactive'];
 const editScope=(req,position)=>req.user.role==='agent'?` AND created_by=$${position}`:'';
 const editArgs=(req,...values)=>req.user.role==='agent'?[...values,req.user.id]:values;

@@ -110,7 +110,7 @@ test('login, fallo y soporte están conectados; sin chat hardcodeado',()=>{
  assert.match(index,/kind:'support'/);
  assert.doesNotMatch(index,/notifyTelegram\(u\.company_id,'security_access','Inicio/);
  assert.doesNotMatch(panel+tg,/-5468425894/);
- assert.match(panel,/tab==='telegram'&&user\.role==='owner'&&<TelegramOwnerPanel\/>/);
+ assert.match(panel,/tab==='telegram'&&canCredentials&&<TelegramOwnerPanel\/>/);
  assert.match(panel,/TELEGRAM_PLATFORM_CHAT_ID/);
  assert.match(panel,/access_notifications/);
  assert.doesNotMatch(index,/void notifyAccess/);

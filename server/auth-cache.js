@@ -22,6 +22,7 @@ export function createAuthCache({ttlMs = 15000, maxEntries = 5000,
         if (entries.size > maxEntries) entries.delete(entries.keys().next().value);
       }
     },
-    size: () => entries.size
+    size: () => entries.size,
+    clear: () => entries.clear()
   };
 }
