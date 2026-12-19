@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS public.crm_knjpro_contact_ai (
 ALTER TABLE public.crm_knjpro_settings
   ADD COLUMN IF NOT EXISTS commercial_phone text;
 
--- Who produced an outbound KNJ message: human | ai | followup | campaign |
--- reminder. Lets the CRM label bot replies distinctly from human replies.
+-- Who produced a KNJ message (contract origin): bot | human | contact |
+-- unknown. Lets the CRM label bot replies distinctly from human replies.
 ALTER TABLE public.messages
   ADD COLUMN IF NOT EXISTS knjpro_origin text;
 

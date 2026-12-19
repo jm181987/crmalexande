@@ -166,6 +166,10 @@ export function validateMessage(message) {
       if (message.text) out.text = message.text;
     }
   }
+  if (message.pause_ai !== undefined) {
+    if (typeof message.pause_ai !== 'boolean') throw new TypeError('Invalid pause_ai');
+    if (message.pause_ai) out.pause_ai = true;
+  }
   for (const [field, max] of [['caption', 1024], ['filename', 200], ['mimetype', 100]]) {
     if (message[field] !== undefined && message[field] !== null && message[field] !== '') {
       if (typeof message[field] !== 'string' || message[field].length > max) throw new TypeError('Invalid ' + field);
@@ -297,7 +301,7 @@ function normalizeKnjproMessageBody(m, payload) {
     mediaObj.url, mediaObj.media_url, mediaObj.mediaUrl, mediaObj.download_url,
     typeof m.media === 'string' ? m.media : null);
   const mime = String(firstString(m.mimetype, m.mime_type, m.mimeType, mediaObj.mimetype, mediaObj.mime_type) || '').toLowerCase();
-  let type = String(firstString(m.type, m.message_type, m.media_type, mediaObj.type) || 'text').toLowerCase();
+  let type = String(firstString(m.type, m.message_type, m.media_type, mediaObj.type, mediaObj.kind) || 'text').toLowerCase();
   if (type === 'sticker') type = 'image';
   if (type === 'voice' || type === 'ptt') type = 'audio';
   if (![...MEDIA_TYPES, 'text'].includes(type)) {
@@ -308,7 +312,7 @@ function normalizeKnjproMessageBody(m, payload) {
     type = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video'
       : mime.startsWith('audio/') ? 'audio' : 'document';
   }
-  let body = firstString(m.caption, m.body, m.text, m.content,
+  let body = firstString(m.caption, mediaObj.caption, m.body, m.text, m.content,
     typeof m.message === 'string' ? m.message : null, m.message?.text, payload?.body, payload?.text);
   body = body ? body.trim() : '';
   const validMediaUrl = mediaUrl && mediaUrl.length <= 2000 && /^https:\/\/[^\s<>\[\]]+$/.test(mediaUrl)
@@ -329,16 +333,23 @@ function normalizeKnjproMessageBody(m, payload) {
   return {type, body: body.slice(0, 10000), media_url: validMediaUrl};
 }
 function knjproOrigin(m, payload, event, direction) {
-  const raw = String(firstString(m.origin, m.source, m.sender_type, payload?.origin, payload?.source) || '').toLowerCase();
-  if (['ai', 'bot', 'assistant', 'ia'].includes(raw)) return 'ai';
-  if (['human', 'agent', 'crm', 'operator', 'manual'].includes(raw)) return 'human';
-  if (['campaign', 'broadcast'].includes(raw)) return 'campaign';
-  if (['reminder', 'appointment'].includes(raw)) return 'reminder';
-  if (['followup', 'follow_up', 'follow-up'].includes(raw)) return 'followup';
-  if (m.is_ai === true || m.from_bot === true || m.bot === true) return 'ai';
-  // message.sent is, by contract, only emitted for bot-generated sends
-  // (AI replies and AI follow-ups); API sends are already stored by the CRM.
-  if (event === 'message.sent' && direction === 'outbound') return 'ai';
+  // Contract (knj-bot-cloud PR35): origin is bot|human|contact|unknown.
+  const raw = String(firstString(m.origin, payload?.origin) || '').toLowerCase();
+  if (['bot', 'human', 'contact', 'unknown'].includes(raw)) return raw;
+  if (['ai', 'assistant', 'ia', 'followup', 'follow_up', 'follow-up'].includes(raw)) return 'bot';
+  if (['agent', 'crm', 'operator', 'manual', 'campaign', 'broadcast', 'reminder', 'appointment'].includes(raw)) return 'human';
+  if (direction === 'inbound') return 'contact';
+  if (event === 'message.sent') return 'unknown';
+  return null;
+}
+export function normalizeKnjproLid(...values) {
+  for (const v of values) {
+    if (v === null || v === undefined) continue;
+    const raw = String(v).trim();
+    const match = /^(\d{5,25})(?:@lid)?$/i.exec(raw);
+    if (match) return match[1];
+    if (/@lid$/i.test(raw)) return raw.replace(/@lid$/i, '');
+  }
   return null;
 }
 
@@ -366,13 +377,18 @@ export function normalizeKnjproWebhook(payload) {
   // Direction-aware phone: for outbound, `from` is our own number, never the
   // contact; for inbound, `to` is our own number.
   const phone = direction === 'outbound'
-    ? normalizeKnjproPhone(firstString(contact.phone, m.to, m.recipient, m.phone, m.remoteJid, m.remote_jid,
+    ? normalizeKnjproPhone(firstString(contact.phone, m.phone, m.to, m.recipient, m.jid, m.remoteJid, m.remote_jid,
         m.chat_id, m.contact_phone, payload.to, payload.phone,
         typeof m.contact === 'string' ? m.contact : null))
-    : normalizeKnjproPhone(firstString(contact.phone, m.from, m.phone, m.remoteJid, m.remote_jid,
+    : normalizeKnjproPhone(firstString(contact.phone, m.phone, m.from, m.jid, m.remoteJid, m.remote_jid,
         m.chat_id, m.contact_phone, m.sender_phone, m.sender?.phone, m.sender?.id,
         payload.from, payload.phone, typeof m.contact === 'string' ? m.contact : null));
-  if (event !== 'message.status' && !phone) return null;
+  // phone is null when WhatsApp only exposes an unresolved LID; the LID is
+  // kept as identity (never as a phone number) so the message stays visible
+  // and merges into the real contact once KNJ resolves the number.
+  const lid = phone ? normalizeKnjproLid(m.lid, contact.lid, payload.lid)
+    : normalizeKnjproLid(m.lid, contact.lid, payload.lid, m.jid, m.remoteJid);
+  if (event !== 'message.status' && !phone && !lid) return null;
   // pushName identifies the customer only on inbound; on outbound it would be
   // the business/bot name, so only an explicit contact name is accepted.
   const name = cleanKnjproName(firstString(contact.push_name, contact.pushName, contact.name,
@@ -385,6 +401,7 @@ export function normalizeKnjproWebhook(payload) {
     company_id: payload.company_id === undefined || payload.company_id === null ? null : String(payload.company_id),
     message_id: String(messageId),
     phone,
+    lid: lid || null,
     name,
     direction,
     type,
@@ -401,11 +418,19 @@ export function normalizeKnjproHistoryConversation(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
   const contact = row.contact && typeof row.contact === 'object' ? row.contact : {};
   const phone = normalizeKnjproPhone(firstString(contact.phone, row.phone, row.contact_phone,
-    row.remoteJid, row.remote_jid, row.chat_id, row.id && /^\d{8,15}$/.test(String(row.id).replace(/\D/g, '')) ? row.id : null,
+    row.jid, row.remoteJid, row.remote_jid, row.chat_id,
     typeof row.contact === 'string' ? row.contact : null));
-  if (!phone) return null;
-  return {phone, name: cleanKnjproName(firstString(contact.push_name, contact.pushName, contact.name,
-    row.pushName, row.push_name, row.name, row.contact_name), phone)};
+  const lid = normalizeKnjproLid(row.lid, contact.lid, phone ? null : row.jid);
+  if (!phone && !lid) return null;
+  const aiEnabled = typeof row.ai_enabled === 'boolean' ? row.ai_enabled
+    : typeof contact.ai_enabled === 'boolean' ? contact.ai_enabled : null;
+  const manual = row.manual === true || contact.manual === true;
+  return {phone, lid: lid || null,
+    name: cleanKnjproName(firstString(contact.push_name, contact.pushName, contact.name,
+      row.pushName, row.push_name, row.name, row.contact_name), phone),
+    ai_enabled: aiEnabled, manual,
+    paused: manual || aiEnabled === false ? true : aiEnabled === true ? false : null,
+    paused_until: parseKnjproTimestamp(row.paused_until, contact.paused_until)};
 }
 export function normalizeKnjproHistoryMessage(row, instanceId, fallbackPhone, fallbackName) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;

@@ -3,7 +3,7 @@ import {signedMediaPath,mediaAuthorized} from './media-access.js';
 import {Router} from 'express';
 import {query} from './db.js';
 import {isIP} from 'node:net';
-import {selectedWhatsappProvider,sendKnjproMedia,ensureKnjproAiPausedForHuman,insertKnjproOutboundMessage} from './knjpro-messaging.js';
+import {selectedWhatsappProvider,sendKnjproMedia,markKnjproAiPausedLocal,insertKnjproOutboundMessage} from './knjpro-messaging.js';
 import {normalizeKnjproPhone} from './knjpro.js';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const editor=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.status(403).json({error:'Only managers may modify inventory'});
@@ -83,8 +83,6 @@ export function registerInventoryRoutes(app,auth){
   if(items.rowCount!==ids.length)return res.status(404).json({error:'One or more inventory items unavailable'});
   const origin=String(process.env.PUBLIC_APP_URL||(process.env.VERCEL_PROJECT_PRODUCTION_URL?'https://'+process.env.VERCEL_PROJECT_PRODUCTION_URL:'')).replace(/\/$/,'');
   const contact=await query('SELECT whatsapp_url FROM crm_inventory_contact_settings WHERE company_id=$1',[req.user.company_id]);const contactUrl=contact.rows[0]?.whatsapp_url||'';
-  try{await ensureKnjproAiPausedForHuman(req.user.company_id,number,req.user.id)}
-  catch{return res.status(502).json({error:'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta',sent:[]})}
   const byId=new Map(items.rows.map(x=>[x.id,x]));const sent=[];
   for(const id of ids){const item=byId.get(id);if(item.status==='inactive')return res.status(409).json({error:'Inactive item cannot be sent',sent});
    const body=renderItem(item,locale,contactUrl);const photos=photosOf(item);
@@ -98,7 +96,7 @@ export function registerInventoryRoutes(app,auth){
     const mimetype=/\.png(?:\?|$)/i.test(photo)?'image/png':/\.webp(?:\?|$)/i.test(photo)?'image/webp':'image/jpeg';
     const caption=photoIndex===0?body:'📷 '+(photoIndex+1)+'/'+photos.length+' — '+item.name;
     let external;
-    try{external=await sendKnjproMedia(req.user.company_id,number,{type:'image',media_url:mediaUrl,caption,mimetype,filename:'inventory-'+id+'-'+(photoIndex+1)+'.'+(mimetype==='image/png'?'png':mimetype==='image/webp'?'webp':'jpg')})}
+    try{external=await sendKnjproMedia(req.user.company_id,number,{type:'image',media_url:mediaUrl,caption,mimetype,filename:'inventory-'+id+'-'+(photoIndex+1)+'.'+(mimetype==='image/png'?'png':mimetype==='image/webp'?'webp':'jpg')},{pauseAi:true});await markKnjproAiPausedLocal(req.user.company_id,number,req.user.id)}
     catch(err){console.error('KNJ inventory photo dispatch failed',{item_id:id,photo_index:photoIndex+1,error:err.message});return res.status(err.status===503?503:502).json({error:'KNJ BOT CLOUD rechazó la foto '+(photoIndex+1),sent,partial_item_id:id,photos_sent:photoIndex,photos_total:photos.length})}
     const marker='[CRM_MEDIA:image:'+(hosted?'/api/public/inventory-image/'+hosted[1]:photo)+':inventory-'+id+'-'+(photoIndex+1)+'.jpg]';
     const saved=await insertKnjproOutboundMessage({conversationId:req.params.id,senderId:req.user.id,body:caption+'\n'+marker,externalId:external,origin:'human'});

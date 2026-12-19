@@ -47,16 +47,20 @@ test('webhook inbound: pushName and phone aliases are captured', () => {
 test('webhook outbound: contact is `to`, never our own `from`; bot origin kept', () => {
   const event = normalizeKnjproWebhook({event: 'message.sent', instance_id: 123,
     message: {id: 3, from: '59811111111', to: '59894920949', from_me: true,
-      contact: {phone: '59894920949', push_name: 'María'}, body: 'Respuesta IA', type: 'text',
+      contact: {phone: '59894920949', push_name: 'María'}, origin: 'bot', body: 'Respuesta IA', type: 'text',
       created_at: '2026-12-18T22:00:00Z'}});
   assert.equal(event.direction, 'outbound');
   assert.equal(event.phone, '59894920949');
   assert.equal(event.name, 'María');
-  assert.equal(event.origin, 'ai');
+  assert.equal(event.origin, 'bot');
   assert.equal(event.created_at, '2026-12-18T22:00:00.000Z');
   const followup = normalizeKnjproWebhook({event: 'message.sent', instance_id: 123,
-    message: {id: 4, to: '59894920949', origin: 'followup', body: '¿Seguís interesado?'}});
-  assert.equal(followup.origin, 'followup');
+    message: {id: 4, phone: '59894920949', jid: '59894920949@s.whatsapp.net', lid: null,
+      contact_name: 'María', direction: 'outbound', origin: 'bot', body: '¿Seguís interesado?',
+      type: 'text', media: null, status: 'sent', created_at: '2026-12-18T22:00:00Z'}});
+  assert.equal(followup.origin, 'bot');
+  assert.equal(followup.phone, '59894920949');
+  assert.equal(followup.name, 'María');
 });
 
 test('webhook media: video, caption and media_url aliases become CRM marker', () => {
@@ -70,12 +74,13 @@ test('webhook media: video, caption and media_url aliases become CRM marker', ()
 test('history conversation/message normalization with identity', () => {
   const identity = normalizeKnjproHistoryConversation(
     {phone: '+55 11 98765-4321', pushName: 'João', last_message_at: '2026-12-18T00:00:00Z'});
-  assert.deepEqual(identity, {phone: '5511987654321', name: 'João'});
+  assert.equal(identity.phone, '5511987654321');
+  assert.equal(identity.name, 'João');
   const bot = normalizeKnjproHistoryMessage(
-    {id: 9, direction: 'outbound', origin: 'ai', body: 'Bot reply', created_at: '2026-12-18T01:00:00Z'},
+    {id: 9, direction: 'outbound', origin: 'bot', body: 'Bot reply', created_at: '2026-12-18T01:00:00Z'},
     '123', identity.phone, identity.name);
   assert.equal(bot.direction, 'outbound');
-  assert.equal(bot.origin, 'ai');
+  assert.equal(bot.origin, 'bot');
   assert.equal(bot.phone, '5511987654321');
   assert.equal(bot.name, 'João');
 });
@@ -111,6 +116,14 @@ function fakeDb({roundRobinAssignee = null} = {}) {
   const id = prefix => prefix + '-' + (++state.seq);
   const queryFn = async (sql, params = []) => {
     const s = sql.replace(/\s+/g, ' ');
+    if (s.includes("custom_fields->>'whatsapp_lid'=$2")) {
+      const row = state.contacts.find(c => c.company_id === params[0] && c.lid === params[1]);
+      return {rowCount: row ? 1 : 0, rows: row ? [{...row, push_name: row.push_name || null}] : []};
+    }
+    if (s.includes('whatsapp_lid') && s.startsWith('UPDATE contacts')) {
+      const row = state.contacts.find(c => c.id === params[0]); row.lid = params[1];
+      return {rowCount: 1, rows: []};
+    }
     if (s.includes("custom_fields->>'whatsapp_push_name'")) {
       const variants = params[1];
       const row = state.contacts.find(c => c.company_id === params[0] &&
@@ -119,7 +132,7 @@ function fakeDb({roundRobinAssignee = null} = {}) {
     }
     if (s.startsWith('INSERT INTO contacts')) {
       const row = {id: id('contact'), company_id: params[0], name: params[1], phone: params[2],
-        push_name: JSON.parse(params[3]).whatsapp_push_name || null, owner_id: null};
+        push_name: JSON.parse(params[3]).whatsapp_push_name || null, lid: JSON.parse(params[3]).whatsapp_lid || null, owner_id: null};
       state.contacts.push(row);
       return {rowCount: 1, rows: [row]};
     }
@@ -230,11 +243,11 @@ test('store: bot outbound visible with origin, no unread; round robin assigns', 
   const {state, queryFn} = fakeDb({roundRobinAssignee: 'agent-1'});
   const bot = normalizeKnjproWebhook({event: 'message.sent', instance_id: 123,
     message: {id: 7, to: '59894920949', contact: {phone: '59894920949', push_name: 'María'},
-      origin: 'ai', body: 'Respuesta del bot'}});
+      origin: 'bot', body: 'Respuesta del bot'}});
   const result = await storeKnjproEvent(company, bot, {queryFn});
   assert.equal(result.stored, true);
   assert.equal(state.messages[0].direction, 'outbound');
-  assert.equal(state.messages[0].knjpro_origin, 'ai');
+  assert.equal(state.messages[0].knjpro_origin, 'bot');
   assert.equal(state.conversations[0].unread_count, 0);
   assert.equal(state.conversations[0].assignee_id, 'agent-1');
   assert.equal(state.contacts[0].owner_id, 'agent-1');
@@ -273,14 +286,14 @@ test('history sync: contacts, names, bot replies; idempotent; no unread inflatio
       pagination: {next_after: null}}),
     listConversationMessages: async () => ({data: [
       {id: 1, direction: 'inbound', body: 'Hola', created_at: '2026-12-18T10:00:00Z'},
-      {id: 2, direction: 'outbound', origin: 'ai', body: 'Bot', created_at: '2026-12-18T10:01:00Z'}
+      {id: 2, direction: 'outbound', origin: 'bot', body: 'Bot', created_at: '2026-12-18T10:01:00Z'}
     ]})
   };
   const cfg = {instance_id: '123'};
   const first = await syncKnjproHistory(company, {queryFn, client, cfg});
   assert.deepEqual(first, {conversations: 1, messages: 2, stored: 2});
   assert.equal(state.contacts[0].name, 'María Pérez');
-  assert.equal(state.messages[1].knjpro_origin, 'ai');
+  assert.equal(state.messages[1].knjpro_origin, 'bot');
   assert.equal(state.conversations[0].unread_count, 0);
   const second = await syncKnjproHistory(company, {queryFn, client, cfg});
   assert.equal(second.stored, 0);
@@ -295,4 +308,35 @@ test('outbound insert claims raced bot echo for the human (no duplicate)', async
     queryFn);
   assert.match(seen[0], /ON CONFLICT \(external_id\)/);
   assert.match(seen[0], /sender_id=COALESCE\(messages\.sender_id,EXCLUDED\.sender_id\)/);
+});
+
+test('contract PR35: LID-only message keeps identity without fake phone', async () => {
+  const event = normalizeKnjproWebhook({event: 'message.received', instance_id: 123,
+    message: {id: 20, contact: null, phone: null, jid: '123456789012@lid', lid: '123456789012',
+      contact_name: 'Ana', direction: 'inbound', body: 'Hola', type: 'text', media: null,
+      origin: 'contact', status: 'received', created_at: '2026-12-18T22:00:00Z'}});
+  assert.equal(event.phone, null);
+  assert.equal(event.lid, '123456789012');
+  assert.equal(event.name, 'Ana');
+  assert.equal(event.origin, 'contact');
+  const {state, queryFn} = fakeDb();
+  // fake DB: lid lookup by custom_fields, then insert
+  const result = await storeKnjproEvent(company, event, {queryFn}).catch(e => ({error: e.message}));
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(state.contacts[0].phone, null);
+  assert.equal(state.contacts[0].name, 'Ana');
+  assert.equal(state.messages.length, 1);
+});
+
+test('contract PR35: pause_ai in send payload, history AI state', async () => {
+  const {validateMessage} = await import('../server/knjpro.js');
+  assert.deepEqual(validateMessage({to: '59894920949', type: 'text', text: 'Hola', pause_ai: true}),
+    {to: '59894920949', type: 'text', text: 'Hola', pause_ai: true});
+  assert.throws(() => validateMessage({to: '59894920949', type: 'text', text: 'Hola', pause_ai: 'yes'}));
+  const identity = normalizeKnjproHistoryConversation(
+    {phone: '59894920949', contact_name: 'María', origin: 'bot',
+     ai_enabled: false, manual: true, paused_until: '2026-12-19T00:00:00Z'});
+  assert.equal(identity.paused, true);
+  assert.equal(identity.manual, true);
+  assert.equal(identity.paused_until, '2026-12-19T00:00:00.000Z');
 });

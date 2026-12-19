@@ -44,7 +44,7 @@ async function dispatch(company,id){
   catch(e){return fail(e?.status===503?'skipped':'failed',e?.status===503?'KNJ BOT CLOUD no está configurado':'KNJ HTTP error')}
   await query("UPDATE crm_inventory_waitlist_dispatches SET status='accepted',evolution_message_id=$3,sent_at=now() WHERE id=$1 AND company_id=$2",[id,company,external]);
   await query('UPDATE crm_inventory_interests SET notified_at=now() WHERE id=$1 AND company_id=$2',[claimed.rows[0].interest_id,company]);
-  await insertKnjproOutboundMessage({conversationId:window.rows[0].id,body,externalId:external,origin:'reminder'});
+  await insertKnjproOutboundMessage({conversationId:window.rows[0].id,body,externalId:external,origin:'human'});
   return {ok:true,status:'accepted_by_knjpro'};
  }
  const pref=await settings(company);if(!pref.instance_id)return fail('skipped','No WhatsApp instance selected');

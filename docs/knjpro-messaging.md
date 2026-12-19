@@ -68,8 +68,7 @@ Piloto por entorno (una sola empresa, sin fila en base de datos):
 - **Respuestas del bot visibles**: los salientes generados por la IA llegan
   por webhook `message.sent` (o por sincronización de historial al abrir la
   conversación / desde el panel) y se muestran en el hilo etiquetados
-  **🤖 IA KNJ**, distintos del humano (nombre del agente), campañas (📣) y
-  recordatorios (⏰). Idempotente por `message.id`: un eco nunca duplica un
+  **🤖 IA KNJ**, distintos del humano (nombre del agente). Idempotente por `message.id`: un eco nunca duplica un
   mensaje ya guardado, y si el eco llega antes que el insert del CRM, la
   fila se reclama para el humano que envió.
 - **Recepción**: contacto/conversación/mensaje desde el webhook con firma
@@ -103,70 +102,35 @@ Piloto por entorno (una sola empresa, sin fila en base de datos):
   número propio si KNJ lo expone), QR PNG bajo demanda y
   start/stop/restart/relink con confirmación.
 
-## Contrato requerido del lado knj-bot-cloud
+## Contrato knj-bot-cloud (implementado, PR35)
 
-El CRM ya implementa su lado; para paridad total KNJ debe exponer:
+El CRM está alineado a este contrato exacto:
 
-1. **Pausa IA por conversación** (hoy no existe; es el único endpoint
-   faltante para el takeover):
-   - `PATCH /api/v1/admin/instances/{instance_id}/conversations/{phone}/ai`
-     con `{ "ai_enabled": false, "paused_until": null }` para pausar
-     (`paused_until` ISO opcional para pausa temporal) y
-     `{ "ai_enabled": true }` para reactivar. `phone` en dígitos E.164 sin
-     `+`. Respuesta `200 {data:{phone, ai_enabled, paused_until}}`.
-   - `GET` en la misma ruta devuelve ese estado.
-   - Semántica obligatoria: mientras está pausado, KNJ **no** genera
-     respuestas IA ni follow-ups para ese teléfono. La comprobación debe
-     hacerse **al momento de despachar** cada respuesta (cancelando lo ya
-     encolado/en generación para ese contacto), para que pausar y responder
-     como humano nunca produzca doble respuesta. Los envíos por API
-     (`POST .../messages`) siguen funcionando pausado o no.
-   - Mientras el endpoint no exista (404/501), el CRM guarda la pausa
-     deseada con `remote_applied=false`, la muestra como "pendiente en
-     KNJ" y el humano igual puede responder; al desplegarse el endpoint,
-     el próximo toggle o respuesta humana la aplica.
-2. **Webhook saliente del bot** `message.sent`: emitirlo por cada mensaje
-   generado por la IA (respuestas y follow-ups automáticos), **no** por
-   envíos originados en la API del CRM (esos ya quedan guardados; basta
-   `message.status`). Payload firmado igual que los demás eventos:
-   ```json
-   {
-     "event": "message.sent",
-     "instance_id": 123,
-     "company_id": 7,
-     "message": {
-       "id": 901,
-       "contact": {"phone": "59894920949", "push_name": "María"},
-       "direction": "outbound",
-       "from_me": true,
-       "origin": "ai",
-       "type": "text",
-       "body": "¡Hola! ¿En qué te ayudo?",
-       "status": "sent",
-       "created_at": "2026-12-18T22:00:00Z"
-     }
-   }
-   ```
-   `origin`: `ai` | `followup` | `human` | `campaign` | `reminder`.
-   Para multimedia: `type` `image|video|audio|document`, `media_url`
-   HTTPS accesible (firmada si es privada), `filename`, `mimetype` y
-   `caption`/`body` opcional. El `id` debe ser el mismo que devuelve
-   `POST .../messages` y el que trae `message.status`.
-3. **Identidad en webhook e historial**: `message.received` y las filas de
-   `GET .../conversations` / `.../conversations/{phone}/messages` deben
-   traer siempre el teléfono real del contacto en dígitos
-   (`contact.phone`) y su nombre de WhatsApp (`contact.push_name` o
-   `pushName`), además de `direction`/`from_me`, `origin`, `type`,
-   `body`/`caption`, `media_url` y `created_at` por mensaje. Sin teléfono
-   real (solo LID) el CRM no puede crear el contacto ni responder: el LID
-   nunca se guarda como número.
-4. **Envío multimedia por API**: `POST .../instances/{id}/messages` debe
-   aceptar `type: "video"` además de `text|image|document|audio`, con
-   `media_url` HTTPS que KNJ descarga, `caption`, `filename` y `mimetype`.
-5. **Estado de instancia**: `GET .../instances/{id}` debería incluir el
-   número propio (`phone`) y un estado claro
-   (`connected|qr|disconnected|stopped|starting`) para validar el cambio
-   de proveedor y los recordatorios internos sin cargar el número a mano.
-6. **Settings**: `PATCH /bots/{id}/settings` debe **fusionar**
-   `conversation_settings` por clave (no reemplazar el objeto entero), para
-   que alternar `followupEnabled` no borre el resto de la configuración.
+1. **Pausa IA por conversación**:
+   `PATCH /api/v1/admin/instances/{instance_id}/conversations/{phone}/ai`
+   con `{ "ai_enabled": false, "paused_until": null }` (`paused_until` ISO
+   opcional) y `GET` en la misma ruta. Mientras está pausado KNJ no genera
+   respuestas IA ni follow-ups para ese teléfono. Además,
+   `POST .../instances/{id}/messages` admite `pause_ai:true`: el CRM lo usa
+   en todo envío humano desde Conversaciones (texto, multimedia, stock)
+   para pausar atómicamente con el envío, sin ventana de doble respuesta.
+   Campañas/recordatorios/waitlist no lo usan (la IA puede seguir).
+2. **Webhooks firmados** `message.received` / `message.sent` /
+   `message.status`, payload `message{id, contact, phone, jid, lid,
+   contact_name, direction, body, type, media, origin, status,
+   created_at}` con `origin` en `bot|human|contact|unknown`. Las
+   respuestas del bot llegan por `message.sent` con `origin:"bot"` y se
+   muestran como **🤖 IA KNJ**; idempotente por `message.id`.
+3. **Identidad**: `phone` es el número real en dígitos o `null` si
+   WhatsApp solo expone un LID sin resolver; en ese caso vienen `jid`/`lid`
+   y el CRM guarda el mensaje bajo esa identidad LID (nunca usa los dígitos
+   del LID como teléfono, no se puede responder hasta resolver) y lo fusiona
+   con el contacto real cuando KNJ resuelve el número. `contact_name` es el
+   pushName: completa/actualiza el nombre sin pisar ediciones manuales.
+4. **Historial**: `GET .../conversations` incluye por conversación
+   `origin`, `ai_enabled`, `manual` y `paused_until` (el CRM sincroniza el
+   estado de pausa desde ahí) y los mensajes traen `origin` para etiquetar
+   bot vs humano.
+5. **Multimedia**: envío por API con `type` `text|image|document|audio|video`
+   y `media_url` HTTPS; recepción con `media` (url/tipo/nombre) en el
+   webhook/historial, mostrada inline en el hilo.

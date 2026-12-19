@@ -131,10 +131,10 @@ export async function sendKnjproMessage(companyId, message) {
   const messageId = result?.data?.id;
   return messageId === undefined || messageId === null ? null : knjproExternalId(cfg.instance_id, messageId);
 }
-export const sendKnjproText = (companyId, phone, text) =>
-  sendKnjproMessage(companyId, {to: phone, type: 'text', text});
-export const sendKnjproMedia = (companyId, phone, media) =>
-  sendKnjproMessage(companyId, {to: phone, ...media});
+export const sendKnjproText = (companyId, phone, text, {pauseAi = false} = {}) =>
+  sendKnjproMessage(companyId, {to: phone, type: 'text', text, ...(pauseAi ? {pause_ai: true} : {})});
+export const sendKnjproMedia = (companyId, phone, media, {pauseAi = false} = {}) =>
+  sendKnjproMessage(companyId, {to: phone, ...media, ...(pauseAi ? {pause_ai: true} : {})});
 
 // Insert an outbound KNJ message row, tagging its origin (human/ai/campaign/
 // reminder/followup) when scripts/knjpro-parity.sql has been applied. If a
@@ -171,11 +171,18 @@ export async function insertKnjproOutboundMessage(
 // overwriting a manually edited name, and find-or-create the WhatsApp
 // conversation (reusing an existing Evolution/BuilderBot thread for the same
 // contact, without touching its external_id).
-export async function ensureKnjproContactConversation(companyId, {phone, name}, queryFn = query) {
+export async function ensureKnjproContactConversation(companyId, {phone, name, lid}, queryFn = query) {
   const normalized = normalizeKnjproPhone(phone);
-  if (!normalized) return null;
+  const lidId = lid ? String(lid).replace(/@lid$/i, '') : null;
+  if (!normalized && !lidId) return null;
   const pushName = cleanKnjproName(name, normalized);
-  let contact = await queryFn(
+  // A previously unresolved LID contact merges into the real number once KNJ
+  // resolves it; the LID itself is never stored as a phone number.
+  let contact = lidId ? await queryFn(
+    `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
+     WHERE company_id=$1 AND custom_fields->>'whatsapp_lid'=$2 ORDER BY created_at LIMIT 1`,
+    [companyId, lidId]) : {rowCount: 0, rows: []};
+  if (!contact.rowCount && normalized) contact = await queryFn(
     `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
      WHERE company_id=$1 AND regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($2::text[])
      ORDER BY created_at LIMIT 1`,
@@ -184,11 +191,18 @@ export async function ensureKnjproContactConversation(companyId, {phone, name}, 
     contact = await queryFn(
       `INSERT INTO contacts(company_id,name,phone,source,custom_fields)
        VALUES($1,$2,$3,'whatsapp',$4::jsonb) RETURNING id,name,phone`,
-      [companyId, pushName || normalized, normalized,
-       JSON.stringify(pushName ? {whatsapp_push_name: pushName} : {})]);
+      [companyId, pushName || normalized || 'WhatsApp', normalized,
+       JSON.stringify({...(pushName ? {whatsapp_push_name: pushName} : {}),
+         ...(lidId ? {whatsapp_lid: lidId} : {})})]);
   } else {
     const row = contact.rows[0];
-    if (row.phone !== normalized) {
+    if (lidId) {
+      await queryFn(
+        `UPDATE contacts SET custom_fields=coalesce(custom_fields,'{}'::jsonb) ||
+           jsonb_build_object('whatsapp_lid',$2::text) WHERE id=$1 AND company_id=$3`,
+        [row.id, lidId, companyId]);
+    }
+    if (normalized && row.phone !== normalized) {
       // Same subscriber, different formatting (or BR/AR mobile "9"): store the
       // real normalized number KNJ reported.
       await queryFn('UPDATE contacts SET phone=$2,updated_at=now() WHERE id=$1 AND company_id=$3',
@@ -210,11 +224,11 @@ export async function ensureKnjproContactConversation(companyId, {phone, name}, 
     `SELECT id,assignee_id FROM conversations
      WHERE company_id=$1 AND channel='whatsapp' AND contact_id=$2
      ORDER BY (external_id=$3) DESC, updated_at DESC LIMIT 1`,
-    [companyId, contactId, normalized]);
+    [companyId, contactId, normalized || ('lid:' + lidId)]);
   if (!conversation.rowCount) {
     conversation = await queryFn(
       "INSERT INTO conversations(company_id,contact_id,channel,external_id) VALUES($1,$2,'whatsapp',$3) RETURNING id,assignee_id",
-      [companyId, contactId, normalized]);
+      [companyId, contactId, normalized || ('lid:' + lidId)]);
     // Same routing parity as Evolution inbound: Round Robin when enabled.
     try {
       await queryFn('SELECT public.crm_assign_round_robin($1,$2)', [companyId, conversation.rows[0].id]);
@@ -227,13 +241,13 @@ export async function ensureKnjproContactConversation(companyId, {phone, name}, 
     } catch { /* round robin is optional; unassigned stays visible to managers */ }
   }
   return {contact_id: contactId, conversation_id: conversation.rows[0].id,
-          assignee_id: conversation.rows[0].assignee_id || null, phone: normalized};
+          assignee_id: conversation.rows[0].assignee_id || null, phone: normalized, lid: lidId};
 }
 
 // Store one normalized KNJ event (inbound, bot outbound or status echo).
 // Idempotent by external_id='knjpro:{instance}:{message_id}'.
 export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true} = {}) {
-  if (!event?.phone) return {stored: false};
+  if (!event?.phone && !event?.lid) return {stored: false};
   const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
   if (!identity) return {stored: false};
   const external = knjproExternalId(event.instance_id, event.message_id);
@@ -322,8 +336,8 @@ export async function getKnjproAiState(companyId, phone, {queryFn = query, clien
     const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
     const remote = await ready.client.getConversationAi(ready.cfg.instance_id, normalized);
     const data = remote?.data || {};
-    if (typeof data.ai_enabled === 'boolean') {
-      const paused = !data.ai_enabled;
+    if (typeof data.ai_enabled === 'boolean' || data.manual === true) {
+      const paused = data.manual === true || data.ai_enabled === false;
       const saved = await writeLocalAiState(companyId, normalized, paused, true, null, queryFn);
       return {...saved, paused, remote_applied: true, paused_until: data.paused_until || saved.paused_until || null};
     }
@@ -363,6 +377,14 @@ export async function ensureKnjproAiPausedForHuman(companyId, phone, userId, dep
   return setKnjproAiPaused(companyId, normalized, true, userId, deps);
 }
 
+// Record the pause KNJ applied atomically via pause_ai:true on a human send.
+export async function markKnjproAiPausedLocal(companyId, phone, userId, queryFn = query) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return {paused: null, remote_applied: false};
+  const saved = await writeLocalAiState(companyId, normalized, true, true, userId, queryFn);
+  return {...saved, paused: true, remote_applied: true};
+}
+
 // --- History sync ------------------------------------------------------------
 // Pull conversations/messages from KNJ so bot replies, names and numbers are
 // visible even if a webhook was missed. Idempotent by message id; old inbound
@@ -381,6 +403,10 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
       if (!identity) continue;
       conversations++;
       await ensureKnjproContactConversation(companyId, identity, queryFn);
+      if (identity.phone && identity.paused !== null && identity.paused !== undefined) {
+        await writeLocalAiState(companyId, identity.phone, identity.paused, true, null, queryFn)
+          .catch(() => {});
+      }
       const history = await ready.client.listConversationMessages(
         ready.cfg.instance_id, identity.phone, {limit: messagesPerConversation});
       const items = (Array.isArray(history?.data) ? history.data : [])
@@ -469,7 +495,7 @@ export function registerKnjproWebhook(app) {
         // message.sent was missed): store it first when the payload carries
         // enough identity/body, then apply the status.
         let updated = await storeKnjproStatus(event);
-        if (!updated && event.phone && event.body && !/^\[WhatsApp /.test(event.body)) {
+        if (!updated && (event.phone || event.lid) && event.body && !/^\[WhatsApp /.test(event.body)) {
           const result = await storeKnjproEvent(cfg.company_id, event, {countUnread: false});
           updated = result.stored || await storeKnjproStatus(event);
         }
@@ -543,12 +569,12 @@ export function registerKnjproSend(app, auth) {
     const number = normalizeKnjproPhone(c.phone);
     if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
     if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
-    let ai;
-    try { ai = await ensureKnjproAiPausedForHuman(req.user.company_id, number, req.user.id); }
-    catch (e) { return res.status(502).json({error: 'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta'}); }
     let external;
-    try { external = await sendKnjproText(req.user.company_id, number, body.trim()); }
+    // pause_ai:true pauses the AI atomically with the human send in KNJ:
+    // no window for a double AI+human reply.
+    try { external = await sendKnjproText(req.user.company_id, number, body.trim(), {pauseAi: true}); }
     catch (e) { return sendError(res, e); }
+    const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
     const saved = await insertKnjproOutboundMessage(
       {conversationId: req.params.id, senderId: req.user.id, body: body.trim(), externalId: external, origin: 'human'});
     await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
@@ -576,9 +602,6 @@ export function registerKnjproSend(app, auth) {
     const origin = String(process.env.PUBLIC_APP_URL ||
       (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : '')).replace(/\/$/, '');
     if (!origin.startsWith('https://')) return res.status(503).json({error: 'PUBLIC_APP_URL HTTPS requerido para enviar multimedia por KNJ'});
-    let ai;
-    try { ai = await ensureKnjproAiPausedForHuman(req.user.company_id, number, req.user.id); }
-    catch (e) { return res.status(502).json({error: 'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta'}); }
     const caption = String(req.body?.caption || '').slice(0, 1000);
     const mediaBody = (caption ? caption + '\n' : '') +
       '[CRM_MEDIA:' + MEDIA_BY_MIME[m.mime] + ':/api/conversations/' + req.params.id + '/media/' + m.id + ':' + m.filename + ']';
@@ -593,12 +616,13 @@ export function registerKnjproSend(app, auth) {
         type: MEDIA_BY_MIME[m.mime],
         media_url: origin + signedMediaPath('chat', m.id),
         caption: caption || undefined, filename: m.filename, mimetype: m.mime
-      });
+      }, {pauseAi: true});
     } catch (e) {
       await query('UPDATE messages SET body=$2 WHERE id=$1',
         [pending.id, '❌ KNJ rechazó el archivo\n' + mediaBody]);
       return sendError(res, e);
     }
+    const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
     const updated = await query('UPDATE messages SET body=$2,external_id=$3 WHERE id=$1 RETURNING *',
       [pending.id, mediaBody, external]);
     res.status(201).json({...updated.rows[0], ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
