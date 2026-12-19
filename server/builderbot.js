@@ -1,7 +1,7 @@
 import {createCipheriv,createDecipheriv,createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {query} from './db.js';
 import {knjproMessagingStatus,knjproCompanyConfig,knjproMessagingReady} from './knjpro-messaging.js';
-import {createKnjproClient} from './knjpro.js';
+import {createKnjproClient,knjproInstanceState} from './knjpro.js';
 const base='https://app.builderbot.cloud/api/v2/';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const uuid=s=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
@@ -63,7 +63,7 @@ export function registerBuilderbot(app,auth){
   if(provider==='knjpro'){
    const cfg=await knjproCompanyConfig(req.user.company_id).catch(()=>null);
    if(!knjproMessagingReady(cfg))return res.status(409).json({error:'KNJ BOT CLOUD no está habilitado o configurado para esta empresa'});
-   try{await createKnjproClient({token:cfg.token}).instance(cfg.instance_id)}catch(e){return res.status(502).json({error:'No se pudo verificar KNJ BOT CLOUD'})}
+   try{const remote=await createKnjproClient({token:cfg.token}).instance(cfg.instance_id);const state=knjproInstanceState(remote);if(['stopped','disconnected','offline','qr','awaiting_qr','waiting_qr','scan_qr'].includes(state.status))return res.status(409).json({error:'La instancia KNJ no está conectada a WhatsApp (estado: '+state.status+'). Escaneá el QR en el panel KNJ antes de activarla.'})}catch(e){return res.status(502).json({error:'No se pudo verificar KNJ BOT CLOUD'})}
   }else if(provider==='builderbot'){
    const cfg=await settings(req.user.company_id);
    try{await remote(cfg,'/settings')}catch(e){return err(res,e)}

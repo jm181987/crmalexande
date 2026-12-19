@@ -122,7 +122,7 @@ const auth=asyncRoute(async(req,res,next)=>{
    if(!permission.rowCount)return res.status(403).json({error:'Permisos no configurados para este módulo',code:'USER_PERMISSION_DENIED',module:moduleKey,action});
    if(permission.rowCount){
     const row=permission.rows[0];
-    const effectiveAction=(moduleKey==='conversations'&&req.method==='POST'&&(/\/read$|\/messages$/.test(req.path)))?'edit':action;
+    const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
     if(!row['can_'+effectiveAction]||(effectiveAction!=='view'&&!row.can_view))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
    }
   }
@@ -862,6 +862,12 @@ app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)
  }
  const r=await query('UPDATE conversations SET assignee_id=$3,updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null]);
  if(!r.rowCount)return res.sendStatus(404);
+ if(assignee){
+  try{
+   const provider=await query('SELECT provider FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[req.user.company_id]);
+   if(provider.rows[0]?.provider==='knjpro')await query('UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',[r.rows[0].contact_id,assignee,req.user.company_id]);
+  }catch{/* provider table optional; assignment already saved */}
+ }
  res.json(r.rows[0]);
 }));
 app.post('/api/conversations/:id/read',auth,asyncRoute(async(req,res)=>{

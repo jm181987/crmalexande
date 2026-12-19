@@ -2,6 +2,7 @@ import {sendgridForCompany} from './sendgrid-settings.js';
 import {unsubscribeUrl} from './campaign-unsubscribe.js';
 import {query} from './db.js';
 import {sendKnjproText} from './knjpro-messaging.js';
+import {normalizeKnjproPhone} from './knjpro.js';
 const json=async r=>{const text=await r.text();if(!r.ok)throw Error('upstream_http_'+r.status);try{return JSON.parse(text)}catch{return {}}};
 export async function dispatchCampaignBatch({limit=10}={}){
  if(process.env.CAMPAIGN_DELIVERY_ENABLED!=='true')return {disabled:true,processed:0};
@@ -40,10 +41,12 @@ export async function dispatchCampaignBatch({limit=10}={}){
     if(r.status!==202)throw Error('sendgrid_http_'+r.status);
     external=r.headers.get('x-message-id');
    }else if(item.channel==='whatsapp'){
-    if(!/^\+?\d{8,15}$/.test(item.phone||''))throw Error('invalid_phone');
     if(item.instance_name==='knjpro'){
-     external=await sendKnjproText(item.company_id,item.phone,item.content);
+     const number=normalizeKnjproPhone(item.phone);
+     if(!number)throw Error('invalid_phone');
+     external=await sendKnjproText(item.company_id,number,item.content);
     }else{
+     if(!/^\+?\d{8,15}$/.test(item.phone||''))throw Error('invalid_phone');
      if(!process.env.EVOLUTION_API_URL||!process.env.EVOLUTION_API_KEY||!item.instance_name)throw Error('evolution_not_configured');
      const base=process.env.EVOLUTION_API_URL.replace(/\/$/,'');
      const response=await fetch(base+'/message/sendText/'+encodeURIComponent(item.instance_name),{method:'POST',headers:{apikey:process.env.EVOLUTION_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({number:item.phone.replace(/^\+/,''),text:item.content}),signal:AbortSignal.timeout(12000)});
