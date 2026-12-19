@@ -22,7 +22,7 @@ const selectKnowledge=(rows,question)=>{
 export function registerAiReceptionRoutes(app,auth){
  const router=Router();router.use(auth);
  router.get('/ai/health',safe(async(req,res)=>{
-  const x=await query('SELECT mode,handoff_enabled FROM crm_ai_settings WHERE company_id=$1',[req.user.company_id]);
+  let x={rows:[]};try{x=await query('SELECT mode,handoff_enabled FROM crm_ai_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
   res.json({configured:Boolean(process.env.OPENAI_API_KEY),mode:x.rows[0]?.mode||'off',handoff_enabled:x.rows[0]?.handoff_enabled!==false,automatic_delivery:false});
  }));
  router.post('/ai/draft',safe(async(req,res)=>{
@@ -31,14 +31,14 @@ export function registerAiReceptionRoutes(app,auth){
   if(!key)return res.status(503).json({error:'OPENAI_API_KEY is not configured on the server'});
   const id=String(req.body?.conversation_id||'');
   if(!/^[0-9a-f-]{36}$/i.test(id))return res.status(400).json({error:'Invalid conversation'});
-  const settings=await query('SELECT mode,instructions,handoff_enabled FROM crm_ai_settings WHERE company_id=$1',[req.user.company_id]);
+  let settings={rows:[]};try{settings=await query('SELECT mode,instructions,handoff_enabled FROM crm_ai_settings WHERE company_id=$1',[req.user.company_id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
   const mode=settings.rows[0]?.mode||'off';
   if(mode==='off')return res.status(409).json({error:'AI is disabled for this company'});
   const conv=await query("SELECT c.id,c.contact_id FROM conversations c WHERE c.id=$1 AND c.company_id=$2"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),[id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])]);
   if(!conv.rowCount)return res.sendStatus(404);
   const [history,knowledge]=await Promise.all([
    query("SELECT direction,body FROM messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 12",[id]),
-   query("SELECT title,content FROM crm_knowledge WHERE company_id=$1 ORDER BY created_at DESC LIMIT 200",[req.user.company_id])
+   query("SELECT title,content FROM crm_knowledge WHERE company_id=$1 ORDER BY created_at DESC LIMIT 200",[req.user.company_id]).catch(e=>{if(e?.code==='42P01'||e?.code==='42703')return {rows:[]};throw e})
   ]);
   const latestInbound=history.rows.find(m=>m.direction==='inbound'&&m.body&&!m.body.includes('[CRM_MEDIA:'))?.body||'';
   const relevant=selectKnowledge(knowledge.rows,latestInbound);

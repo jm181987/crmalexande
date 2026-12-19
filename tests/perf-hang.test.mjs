@@ -58,7 +58,8 @@ test('conversation list truncates last_message payload', async () => {
 
 test('frontend fetch has a timeout so a hung request cannot kill polling', () => {
   const src = readFileSync(new URL('../src/main.jsx', import.meta.url), 'utf8');
-  assert.match(src, /signal:AbortSignal\.timeout\(method==='GET'\?20000:45000\)/);
+  assert.match(src, /signal:fetchSignal\(method==='GET'\?20000:45000\)/);
+  assert.match(src, /AbortSignal\.timeout\(ms\)/);
 });
 
 test('perf indexes script covers polling hot paths and is idempotent', () => {
