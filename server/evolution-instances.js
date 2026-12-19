@@ -37,6 +37,21 @@ async function derivationNoticeEvolution(inst,conversationId,phone,botText,routi
    await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,'outbound',$2,$3) ON CONFLICT DO NOTHING",[conversationId,text,sent.key?.id?inst.name+':'+sent.key.id:null]);
    await query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND company_id=$2',[conversationId,inst.company_id]);}},query);
 }
+// Send one bot-side text on the conversation's Evolution instance
+// (derivation notice after AI reactivation/transfer). LID-only or
+// unlinked chats throw; the caller records send_failed, never invents.
+export async function sendEvolutionText(companyId,conversationId,phone,text){
+ if(!/^\d{8,15}$/.test(String(phone||'')))throw Object.assign(new Error('Evolution: número no verificado'),{status:409});
+ const c=await query('SELECT external_id FROM conversations WHERE id=$1 AND company_id=$2 AND channel=\'whatsapp\'',[conversationId,companyId]);
+ const match=/^(crm-[a-z0-9-]{3,50}):/.exec(c.rows[0]?.external_id||'');
+ if(!match)throw Object.assign(new Error('Evolution: conversación sin instancia vinculada'),{status:409});
+ const inst=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[companyId,match[1]]);
+ if(!inst.rowCount)throw Object.assign(new Error('Evolution: instancia de otra empresa'),{status:403});
+ const e=cfg();if(!ready(e))throw Object.assign(new Error('Evolution API no configurada'),{status:503});
+ const sent=await remote(e,'/message/sendText/'+encodeURIComponent(match[1]),'POST',{number:phone,text});
+ await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,'outbound',$2,$3) ON CONFLICT DO NOTHING",[conversationId,text,sent.key?.id?match[1]+':'+sent.key.id:null]);
+ await query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND company_id=$2',[conversationId,companyId]);
+}
 export async function removeEvolutionInstance(name){
  const e=cfg();
  if(!ready(e))throw Object.assign(new Error('Evolution API no configurada'),{status:503});
