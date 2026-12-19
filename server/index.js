@@ -38,6 +38,7 @@ import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermis
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
 import {syncContactOpportunitySafe,backfillContactOpportunitiesSafe} from './contact-opportunity-sync.js';
+import {DEFAULT_STAGES,ensureDefaultPipelineSafe} from './pipeline-stages.js';
 const authReadCache=createAuthCache({ttlMs:15000});
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
@@ -795,14 +796,17 @@ app.patch('/api/contacts/:id',auth,asyncRoute(async(req,res)=>{
  if(!r.rowCount)return res.status(404).json({error:'Contact not found'});res.json(r.rows[0]);
 }));
 app.get('/api/pipelines',auth,asyncRoute(async(req,res)=>{
+ // Kanban must always have estados: seed the default funnel/stages for
+ // this company when missing and repair orphan opportunities first.
+ await ensureDefaultPipelineSafe(req.user.company_id,query);
  const a=await query('SELECT * FROM pipelines WHERE company_id=$1 ORDER BY created_at',[req.user.company_id]);
  const b=await query('SELECT s.* FROM stages s JOIN pipelines p ON p.id=s.pipeline_id WHERE p.company_id=$1 ORDER BY s.position',[req.user.company_id]);res.json({pipelines:a.rows,stages:b.rows});
 }));
 app.post('/api/pipelines',auth,manager,asyncRoute(async(req,res)=>{
  if(!valid(req.body.name))return res.status(400).json({error:'Name required'});
  const r=await query('INSERT INTO pipelines(company_id,name) VALUES($1,$2) RETURNING *',[req.user.company_id,req.body.name.trim()]);
- for(const [i,name] of ['Novo Lead','Qualificação','Proposta','Vendido','Perdido'].entries())
- await query('INSERT INTO stages(pipeline_id,name,position,status) VALUES($1,$2,$3,$4)',[r.rows[0].id,name,i,i===3?'won':i===4?'lost':'open']);
+ for(const [i,stage] of DEFAULT_STAGES.entries())
+ await query('INSERT INTO stages(pipeline_id,name,position,status) VALUES($1,$2,$3,$4)',[r.rows[0].id,stage.name,i,stage.status]);
  res.status(201).json(r.rows[0]);
 }));
 // Tenant-scoped stage customization; status determines reporting semantics.
@@ -834,10 +838,12 @@ app.put('/api/opportunities/followup-settings',auth,manager,asyncRoute(async(req
  else await query("INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config,enabled) VALUES($1,'Seguimiento de oportunidades sin respuesta','opportunity_no_reply','create_task',jsonb_build_object('days',$2),$3)",[req.user.company_id,days,enabled]);
  res.json({enabled,days});
 }));
-const contactOppBackfillAt=new Map();
+const contactOppBackfillAt=new Map(),pipelineStagesEnsureAt=new Map();
 app.get('/api/opportunities',auth,asyncRoute(async(req,res)=>{
  const backfillKey=req.user.company_id,lastBackfill=contactOppBackfillAt.get(backfillKey)||0;
  if(Date.now()-lastBackfill>5*60000){contactOppBackfillAt.set(backfillKey,Date.now());await backfillContactOpportunitiesSafe(backfillKey,query)}
+ const lastEnsure=pipelineStagesEnsureAt.get(backfillKey)||0;
+ if(Date.now()-lastEnsure>60000){pipelineStagesEnsureAt.set(backfillKey,Date.now());await ensureDefaultPipelineSafe(backfillKey,query)}
  const oppSql=areaExpr=>'SELECT o.*,c.name AS contact_name,c.phone AS contact_phone,c.email AS contact_email,c.source AS contact_source,c.tags AS contact_tags,c.notes AS contact_notes,owner.name AS owner_name,chat.assignee_id,assignee.name AS assignee_name,'+areaExpr+' AS assignment_area,st.name AS stage_name,pl.name AS pipeline_name,(SELECT max(m.created_at) FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id AND m.direction IN (\'inbound\',\'outbound\')) AS last_contact_at FROM opportunities o JOIN contacts c ON c.id=o.contact_id AND c.company_id=o.company_id LEFT JOIN users owner ON owner.id=o.owner_id AND owner.company_id=o.company_id LEFT JOIN pipelines pl ON pl.id=o.pipeline_id AND pl.company_id=o.company_id LEFT JOIN stages st ON st.id=o.stage_id AND st.pipeline_id=o.pipeline_id LEFT JOIN LATERAL (SELECT v.assignee_id,'+(areaExpr==='NULL::text'?'NULL::text':'COALESCE(v.assignment_area,v.attention_area)')+' AS assignment_area FROM conversations v WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id ORDER BY v.updated_at DESC LIMIT 1) chat ON true LEFT JOIN users assignee ON assignee.id=chat.assignee_id AND assignee.company_id=o.company_id WHERE o.company_id=$1 AND o.deleted_at IS NULL'+(agent(req.user)?' AND (o.owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=o.contact_id AND cv.company_id=o.company_id AND cv.assignee_id=$2))':'')+' ORDER BY COALESCE(o.updated_at,o.created_at) DESC LIMIT 500';
  let r;
  try{r=await query(oppSql('chat.assignment_area'),p(req.user))}

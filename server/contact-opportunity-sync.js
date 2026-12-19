@@ -12,7 +12,7 @@
 // One SQL statement does the whole sync: an advisory transaction lock per
 // company+conversation serializes concurrent webhook deliveries, the
 // contact is touched and re-owned by the assignee, the default pipeline
-// and its first open stage are created only when the company has none,
+// and its default stages are created only when the company has none,
 // and the open opportunity is updated in place instead of duplicated on
 // every message. Everything is scoped by company_id (Barão/Zarko never
 // mix); visibility stays with the existing contact/opportunity scopes
@@ -62,25 +62,34 @@ pipe AS (
   LIMIT 1
 ),
 existing_stage AS (
-  SELECT s.id, s.status
+  SELECT s.id, s.status, s.position
     FROM stages s JOIN pipe ON pipe.id = s.pipeline_id
    WHERE s.status = 'open'
    ORDER BY s.position, s.id
    LIMIT 1
 ),
-inserted_stage AS (
+inserted_stages AS (
   INSERT INTO stages(pipeline_id, name, position, status)
-  SELECT pipe.id, 'Novo Lead',
-         COALESCE((SELECT MAX(s2.position) + 1 FROM stages s2
-                    WHERE s2.pipeline_id = pipe.id), 0),
-         'open'
+  SELECT pipe.id, d.name,
+         COALESCE((SELECT MAX(s2.position) FROM stages s2
+                    WHERE s2.pipeline_id = pipe.id), -1)
+           + row_number() OVER (ORDER BY d.ord),
+         d.status
     FROM pipe
+    CROSS JOIN (VALUES ('Novo Lead',0,'open'),('Qualificação',1,'open'),
+      ('Proposta',2,'open'),('Vendido',3,'won'),('Perdido',4,'lost'))
+      AS d(name, ord, status)
    WHERE NOT EXISTS (SELECT 1 FROM existing_stage)
-  RETURNING id, status
+     AND NOT EXISTS (SELECT 1 FROM stages s3
+                      WHERE s3.pipeline_id = pipe.id
+                        AND lower(s3.name) = lower(d.name))
+  RETURNING id, status, position
 ),
 stage AS (
-  SELECT id, status FROM existing_stage
-  UNION ALL SELECT id, status FROM inserted_stage
+  SELECT id, status, position FROM existing_stage
+  UNION ALL
+  SELECT id, status, position FROM inserted_stages WHERE status = 'open'
+  ORDER BY position
   LIMIT 1
 ),
 existing_opp AS (
@@ -191,21 +200,32 @@ pipe AS (
   SELECT id FROM existing_pipe UNION ALL SELECT id FROM inserted_pipe LIMIT 1
 ),
 existing_stage AS (
-  SELECT s.id, s.status FROM stages s JOIN pipe ON pipe.id = s.pipeline_id
+  SELECT s.id, s.status, s.position FROM stages s JOIN pipe ON pipe.id = s.pipeline_id
    WHERE s.status = 'open' ORDER BY s.position, s.id LIMIT 1
 ),
-inserted_stage AS (
+inserted_stages AS (
   INSERT INTO stages(pipeline_id, name, position, status)
-  SELECT pipe.id, 'Novo Lead',
-         COALESCE((SELECT MAX(s2.position) + 1 FROM stages s2
-                    WHERE s2.pipeline_id = pipe.id), 0), 'open'
+  SELECT pipe.id, d.name,
+         COALESCE((SELECT MAX(s2.position) FROM stages s2
+                    WHERE s2.pipeline_id = pipe.id), -1)
+           + row_number() OVER (ORDER BY d.ord),
+         d.status
     FROM pipe
+    CROSS JOIN (VALUES ('Novo Lead',0,'open'),('Qualificação',1,'open'),
+      ('Proposta',2,'open'),('Vendido',3,'won'),('Perdido',4,'lost'))
+      AS d(name, ord, status)
    WHERE NOT EXISTS (SELECT 1 FROM existing_stage)
-  RETURNING id, status
+     AND NOT EXISTS (SELECT 1 FROM stages s3
+                      WHERE s3.pipeline_id = pipe.id
+                        AND lower(s3.name) = lower(d.name))
+  RETURNING id, status, position
 ),
 stage AS (
-  SELECT id, status FROM existing_stage
-  UNION ALL SELECT id, status FROM inserted_stage LIMIT 1
+  SELECT id, status, position FROM existing_stage
+  UNION ALL
+  SELECT id, status, position FROM inserted_stages WHERE status = 'open'
+  ORDER BY position
+  LIMIT 1
 ),
 inserted_opp AS (
   INSERT INTO opportunities(
