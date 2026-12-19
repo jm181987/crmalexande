@@ -197,3 +197,49 @@ test('instances client lists with company filter', async () => {
  }});
  assert.equal((await client.instances({companyId: '2', limit: 100})).data[0].id, '3');
 });
+
+import {fetchKnjproOptions, normalizeKnjproCompanies, normalizeKnjproBots} from '../server/knjpro.js';
+test('config options normalize companies/bots with name, id and status', async () => {
+  assert.deepEqual(normalizeKnjproCompanies([{id: 2, name: 'Zarko CRM', status: 'active', plan: 'starter'}, {id: 'x'}]),
+    [{id: '2', name: 'Zarko CRM', status: 'active', plan: 'starter'}]);
+  assert.deepEqual(normalizeKnjproBots([{id: 3, company_id: 2, name: 'Mathias', runtime_status: 'connected', enabled: true}]),
+    [{id: '3', company_id: '2', name: 'Mathias', status: 'connected', enabled: true}]);
+  const client = {
+    companies: async () => ({data: [{id: '2', name: 'Zarko CRM', status: 'active'}], pagination: {next_after: null}}),
+    bots: async () => ({data: [{id: '3', company_id: '2', name: 'Mathias', runtime_status: 'connected'}]}),
+    instances: async () => ({data: [{id: '3', company_id: '2', name: 'Mathias', runtime_status: 'connected'}]})
+  };
+  const options = await fetchKnjproOptions(client);
+  assert.equal(options.companies[0].name, 'Zarko CRM');
+  assert.equal(options.bots[0].company_id, '2');
+  assert.equal(options.instances[0].connected, true);
+  assert.deepEqual(options.errors, {});
+});
+test('config options degrade per scope: no companies/instances read still offers bots', async () => {
+  const forbidden = () => Promise.reject(Object.assign(new Error('HTTP 403'), {status: 403}));
+  const client = {
+    companies: forbidden,
+    bots: async () => ({data: [{id: '3', company_id: '2', name: 'Mathias', runtime_status: 'connected'}]}),
+    instances: forbidden
+  };
+  const options = await fetchKnjproOptions(client);
+  assert.deepEqual(options.companies, [{id: '2', name: null, status: null, plan: null}]);
+  assert.equal(options.instances[0].id, '3'); // instance = local bot
+  assert.equal(options.instances_from_bots, true);
+  assert.match(options.errors.companies, /forbidden_scope/);
+  assert.match(options.errors.instances, /forbidden_scope/);
+});
+test('config options paginate and isolate tenants by company_id', async () => {
+  const pages = {
+    companies: [{data: [{id: '2', name: 'Zarko'}], pagination: {next_after: '2'}},
+                {data: [{id: '3', name: 'Otra'}], pagination: {next_after: null}}],
+    bots: [{data: [{id: '3', company_id: '2', name: 'Mathias'}], pagination: {next_after: null}}],
+    instances: [{data: [], pagination: {next_after: null}}]
+  };
+  const client = Object.fromEntries(Object.entries(pages).map(([k, list]) => {
+    let i = 0; return [k, async () => list[i++]];
+  }));
+  const options = await fetchKnjproOptions(client);
+  assert.deepEqual(options.companies.map(c => c.id), ['2', '3']);
+  assert.equal(options.bots[0].company_id, '2');
+});

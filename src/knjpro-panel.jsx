@@ -42,6 +42,16 @@ const STRINGS = {
     confirmSync: '¿Traer contactos, nombres, números y respuestas del bot desde KNJ al CRM?',
     pauseAi: 'Pausar IA (todas las conversaciones)', resumeAi: 'Reactivar IA',
     followup: 'Seguimientos automáticos IA', confirmAi: name => '¿Cambiar el estado global de ' + name + '?',
+    pickCompany: 'Empresa KNJ', pickBot: 'Bot', pickInstance: 'Instancia',
+    choose: 'Elegir…', refreshOptions: 'Actualizar opciones', loadingOptions: 'Cargando opciones de KNJ…',
+    manualIds: 'Cargar IDs a mano (avanzado)', hideManual: 'Ocultar carga manual',
+    optionsHint: 'Elegí empresa, bot e instancia de la lista y guardá. Las opciones son las que ve el token guardado.',
+    saveTokenFirst: 'Guardá primero el token y después actualizá las opciones para elegir empresa, bot e instancia.',
+    noCompanies: 'KNJ no devolvió empresas para este token.', noBots: 'No hay bots para la empresa elegida.',
+    noInstances: 'No hay instancias para el bot elegido.', notInList: 'guardado, no está en la lista',
+    scopeError: scope => 'El token no tiene permiso ' + scope + ': pedilo en la clave API de KNJ o cargá los IDs a mano.',
+    optionsError: 'No se pudieron cargar las opciones de KNJ. Podés reintentar o cargar los IDs a mano.',
+    fromBots: 'Instancias tomadas de la lista de bots (el token no tiene instances:read).',
     webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
   },
   pt: {
@@ -83,6 +93,16 @@ const STRINGS = {
     confirmSync: 'Trazer contatos, nomes, números e respostas do bot do KNJ para o CRM?',
     pauseAi: 'Pausar IA (todas as conversas)', resumeAi: 'Reativar IA',
     followup: 'Follow-ups automáticos IA', confirmAi: name => 'Alterar o estado global da ' + name + '?',
+    pickCompany: 'Empresa KNJ', pickBot: 'Bot', pickInstance: 'Instância',
+    choose: 'Escolher…', refreshOptions: 'Atualizar opções', loadingOptions: 'Carregando opções do KNJ…',
+    manualIds: 'Preencher IDs à mão (avançado)', hideManual: 'Ocultar preenchimento manual',
+    optionsHint: 'Escolha empresa, bot e instância da lista e salve. As opções são as que o token salvo enxerga.',
+    saveTokenFirst: 'Salve primeiro o token e depois atualize as opções para escolher empresa, bot e instância.',
+    noCompanies: 'O KNJ não retornou empresas para este token.', noBots: 'Não há bots para a empresa escolhida.',
+    noInstances: 'Não há instâncias para o bot escolhido.', notInList: 'salvo, não está na lista',
+    scopeError: scope => 'O token não tem permissão ' + scope + ': peça na chave API do KNJ ou preencha os IDs à mão.',
+    optionsError: 'Não foi possível carregar as opções do KNJ. Tente de novo ou preencha os IDs à mão.',
+    fromBots: 'Instâncias tiradas da lista de bots (o token não tem instances:read).',
     webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
   },
   en: {
@@ -124,6 +144,16 @@ const STRINGS = {
     confirmSync: 'Pull contacts, names, numbers and bot replies from KNJ into the CRM?',
     pauseAi: 'Pause AI (all conversations)', resumeAi: 'Resume AI',
     followup: 'Automatic AI follow-ups', confirmAi: name => 'Change the global ' + name + ' state?',
+    pickCompany: 'KNJ company', pickBot: 'Bot', pickInstance: 'Instance',
+    choose: 'Choose…', refreshOptions: 'Refresh options', loadingOptions: 'Loading KNJ options…',
+    manualIds: 'Type IDs by hand (advanced)', hideManual: 'Hide manual entry',
+    optionsHint: 'Pick company, bot and instance from the list, then save. Options are what the saved token can see.',
+    saveTokenFirst: 'Save the token first, then refresh options to pick company, bot and instance.',
+    noCompanies: 'KNJ returned no companies for this token.', noBots: 'No bots for the chosen company.',
+    noInstances: 'No instances for the chosen bot.', notInList: 'saved, not in the list',
+    scopeError: scope => 'The token lacks the ' + scope + ' permission: add it to the KNJ API key or type the IDs by hand.',
+    optionsError: 'Could not load KNJ options. Retry or type the IDs by hand.',
+    fromBots: 'Instances taken from the bot list (the token lacks instances:read).',
     webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
   }
 };
@@ -136,7 +166,9 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
   const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false, commercial_phone: ''});
   const [webhookForm, setWebhookForm] = useState({url: '', secret: ''});
   const [webhookRemote, setWebhookRemote] = useState(undefined);
-  const [instances, setInstances] = useState(null);
+  const [options, setOptions] = useState(null);
+  const [optionsBusy, setOptionsBusy] = useState(false);
+  const [manual, setManual] = useState(false);
   const [status, setStatus] = useState(null), [settings, setSettings] = useState(null);
   const [qr, setQr] = useState(''), [busy, setBusy] = useState(false), [notice, setNotice] = useState('');
   const active = useRef(null), url = useRef('');
@@ -162,6 +194,7 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
       setConfig(c); setConfigState('ready');
       setForm(f => ({...f, knj_company_id: c.knj_company_id || '', bot_id: c.bot_id || '', instance_id: c.instance_id || '', enabled: !!c.enabled, commercial_phone: c.commercial_phone || ''}));
       setWebhookForm(f => ({...f, url: c.webhook_url || (window.location.origin + (c.webhook_endpoint || '/api/webhooks/knjpro'))}));
+      if (c.configured) loadOptions(false).catch(() => {});
       return c;
     } catch { setConfigState('error'); return null; }
   }
@@ -179,22 +212,37 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
       await refreshConfig();
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
-  async function discoverInstances() {
-    setBusy(true); setNotice('');
+  async function loadOptions(refresh) {
+    setOptionsBusy(true);
     try {
-      const q = new URLSearchParams();
-      if (form.knj_company_id) q.set('knj_company_id', form.knj_company_id);
-      if (form.bot_id) q.set('bot_id', form.bot_id);
-      const r = await fetch('/api/knjpro/instances?' + q, {credentials: 'same-origin', cache: 'no-store'});
+      const r = await fetch('/api/knjpro/options' + (refresh ? '?refresh=1' : ''), {credentials: 'same-origin', cache: 'no-store'});
       if (!r.ok) throw Error(await responseError(r));
-      const result = await r.json();
-      setInstances(result.data || []);
-      if (!(result.data || []).length) setNotice(t.discoverNone);
-    } catch (e) { setInstances(null); setNotice(e.message || t.unavailable); } finally { setBusy(false); }
+      setOptions(await r.json());
+    } catch (e) { setOptions({companies: [], bots: [], instances: [], errors: {load: 'unavailable'}}); }
+    finally { setOptionsBusy(false); }
   }
-  async function applyInstance(inst) {
-    if (!window.confirm(t.confirmInstance(inst.id))) return;
-    await saveConfig({instance_id: inst.id, knj_company_id: inst.company_id || form.knj_company_id, bot_id: inst.bot_id || form.bot_id});
+  const optLabel = o => (o.name ? o.name + ' · ' : '') + '#' + o.id + (o.status ? ' · ' + o.status : '');
+  const botsForCompany = (options?.bots || []).filter(b => !form.knj_company_id || String(b.company_id) === String(form.knj_company_id));
+  const instancesForBot = (options?.instances || []).filter(i => !form.bot_id || String(i.bot_id || i.id) === String(form.bot_id));
+  function pickCompany(id) {
+    const bots = (options?.bots || []).filter(b => String(b.company_id) === String(id));
+    const keepBot = bots.some(b => String(b.id) === String(form.bot_id));
+    setForm(f => ({...f, knj_company_id: id,
+      bot_id: keepBot ? f.bot_id : (bots.length === 1 ? bots[0].id : ''),
+      instance_id: keepBot ? f.instance_id : (bots.length === 1 ? bots[0].id : '')}));
+  }
+  function pickBot(id) {
+    const bot = (options?.bots || []).find(b => String(b.id) === String(id));
+    const inst = (options?.instances || []).find(i => String(i.bot_id || i.id) === String(id));
+    // In KNJ the instance is the local bot: same ID.
+    setForm(f => ({...f, bot_id: id, instance_id: inst ? inst.id : id,
+      knj_company_id: bot?.company_id || f.knj_company_id}));
+  }
+  function pickInstance(id) {
+    const inst = (options?.instances || []).find(i => String(i.id) === String(id));
+    setForm(f => ({...f, instance_id: id,
+      bot_id: inst?.bot_id || f.bot_id,
+      knj_company_id: inst?.company_id || f.knj_company_id}));
   }
   async function runAction(action) {
     if (!window.confirm('¿Confirmás la acción ' + action + ' en la instancia KNJ?')) return;
@@ -304,21 +352,58 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
     {config && config.server_enabled === false && <p role="alert">{t.serverDisabled}</p>}
     {config?.db_status === 'missing_table' && <p role="alert">{t.missingTable}</p>}
     {config?.db_status === 'missing_columns' && <p role="alert">{t.missingColumns}</p>}
-    <div style={{display: 'grid', gap: 8, maxWidth: 560}}>
+    <div style={{display: 'grid', gap: 8, maxWidth: 720}}>
       <p>{cfg.enabled ? t.enabledOn : t.enabledOff} · {cfg.configured ? t.tokenSaved : t.tokenMissing}</p>
-      <label>{t.companyId}<input value={form.knj_company_id} onChange={e => setForm({...form, knj_company_id: e.target.value})} inputMode="numeric"/></label>
-      <label>{t.botId}<input value={form.bot_id} onChange={e => setForm({...form, bot_id: e.target.value})} inputMode="numeric"/></label>
-      <label>{t.instanceId}<input value={form.instance_id} onChange={e => setForm({...form, instance_id: e.target.value})} inputMode="numeric"/></label>
-      <div style={{display: 'grid', gap: 6}}>
-        <button type="button" disabled={busy || !cfg.configured} onClick={discoverInstances}>{busy ? t.discovering : t.discover}</button>
-        {instances && instances.length > 0 && <div style={{display: 'grid', gap: 6}}>
-          <p style={{margin: 0}}>{t.discoverFound}:</p>
-          {instances.map(inst => <div key={inst.id} style={{display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap'}}>
-            <span>#{inst.id}{inst.name ? ' · ' + inst.name : ''} · {inst.status}{String(form.instance_id) === inst.id ? ' · ' + t.currentInstance : ''}</span>
-            <button type="button" disabled={busy || String(form.instance_id) === inst.id} onClick={() => applyInstance(inst)}>{t.useInstance}</button>
-          </div>)}
-        </div>}
+      <p style={{margin: 0}}>{t.optionsHint}</p>
+      {!cfg.configured && <p role="status" style={{margin: 0}}>{t.saveTokenFirst}</p>}
+      {options?.errors?.companies?.startsWith('forbidden_scope') && <p role="alert" style={{margin: 0}}>{t.scopeError('companies:read')}</p>}
+      {options?.errors?.bots === 'forbidden_scope' && <p role="alert" style={{margin: 0}}>{t.scopeError('bots:read')}</p>}
+      {options?.errors?.instances === 'forbidden_scope' && <p role="alert" style={{margin: 0}}>{t.scopeError('instances:read')}</p>}
+      {options?.instances_from_bots && options?.errors?.instances?.includes('forbidden') && <p role="status" style={{margin: 0}}>{t.fromBots}</p>}
+      {options?.errors?.load && <p role="alert" style={{margin: 0}}>{t.optionsError}</p>}
+      {options && !options.companies.length && !options.errors?.load && <p role="status" style={{margin: 0}}>{t.noCompanies}</p>}
+      <label>{t.pickCompany}
+        <select value={form.knj_company_id || ''} disabled={busy || optionsBusy || !cfg.configured}
+          onChange={e => pickCompany(e.target.value)}
+          style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}>
+          <option value="">{optionsBusy ? t.loadingOptions : t.choose}</option>
+          {form.knj_company_id && !(options?.companies || []).some(c => String(c.id) === String(form.knj_company_id)) &&
+            <option value={form.knj_company_id}>#{form.knj_company_id} · {t.notInList}</option>}
+          {(options?.companies || []).map(c => <option key={c.id} value={c.id}>{optLabel(c)}</option>)}
+        </select></label>
+      <label>{t.pickBot}
+        <select value={form.bot_id || ''} disabled={busy || optionsBusy || !cfg.configured}
+          onChange={e => pickBot(e.target.value)}
+          style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}>
+          <option value="">{optionsBusy ? t.loadingOptions : t.choose}</option>
+          {form.bot_id && !botsForCompany.some(b => String(b.id) === String(form.bot_id)) &&
+            <option value={form.bot_id}>#{form.bot_id} · {t.notInList}</option>}
+          {botsForCompany.map(b => <option key={b.id} value={b.id}>{optLabel(b)}</option>)}
+        </select></label>
+      {options && form.knj_company_id && !botsForCompany.length && <p role="status" style={{margin: 0}}>{t.noBots}</p>}
+      <label>{t.pickInstance}
+        <select value={form.instance_id || ''} disabled={busy || optionsBusy || !cfg.configured}
+          onChange={e => pickInstance(e.target.value)}
+          style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}>
+          <option value="">{optionsBusy ? t.loadingOptions : t.choose}</option>
+          {form.instance_id && !instancesForBot.some(i => String(i.id) === String(form.instance_id)) &&
+            <option value={form.instance_id}>#{form.instance_id} · {t.notInList}</option>}
+          {instancesForBot.map(i => <option key={i.id} value={i.id}>{optLabel(i)}</option>)}
+        </select></label>
+      {options && form.bot_id && !instancesForBot.length && <p role="status" style={{margin: 0}}>{t.noInstances}</p>}
+      <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
+        <button type="button" disabled={busy || optionsBusy || !cfg.configured}
+          style={{minHeight: 52, padding: '0 18px'}}
+          onClick={() => loadOptions(true)}>{optionsBusy ? t.loadingOptions : t.refreshOptions}</button>
+        <button type="button" disabled={busy}
+          style={{minHeight: 52, padding: '0 18px'}}
+          onClick={() => setManual(m => !m)}>{manual ? t.hideManual : t.manualIds}</button>
       </div>
+      {manual && <div style={{display: 'grid', gap: 8}}>
+        <label>{t.companyId}<input value={form.knj_company_id} onChange={e => setForm({...form, knj_company_id: e.target.value})} inputMode="numeric" style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}/></label>
+        <label>{t.botId}<input value={form.bot_id} onChange={e => setForm({...form, bot_id: e.target.value})} inputMode="numeric" style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}/></label>
+        <label>{t.instanceId}<input value={form.instance_id} onChange={e => setForm({...form, instance_id: e.target.value})} inputMode="numeric" style={{minHeight: 52, fontSize: 16, width: '100%', boxSizing: 'border-box'}}/></label>
+      </div>}
       <label>{t.commercialPhone}<input value={form.commercial_phone} onChange={e => setForm({...form, commercial_phone: e.target.value})} inputMode="tel" placeholder="59894920949"/></label>
       <label>{t.token}<input type="password" autoComplete="new-password" value={form.api_token} onChange={e => setForm({...form, api_token: e.target.value})}/></label>
       <label><input type="checkbox" checked={form.enabled} onChange={e => setForm({...form, enabled: e.target.checked})}/> {t.enable}</label>

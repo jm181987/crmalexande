@@ -540,3 +540,79 @@ export function normalizeKnjproHistoryMessage(row, instanceId, fallbackPhone, fa
   // messages; bot rows must say so (direction/from_me/origin) per contract.
   return event;
 }
+
+// --- Config selectors (companies / bots / instances) -----------------------
+// The owner picks from what the saved token can see instead of hand-typing
+// numeric IDs. Each resource fails independently: a key without
+// companies:read still gets bots/instances, and the panel says which scope
+// is missing instead of showing a bare error.
+const cleanLabel = value => typeof value === 'string' && value.trim() ? value.trim().slice(0, 100) : null;
+export function normalizeKnjproCompanies(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter(r => r && NUM.test(String(r.id ?? '')))
+    .map(r => ({id: String(r.id), name: cleanLabel(r.name) || cleanLabel(r.slug),
+      status: typeof r.status === 'string' ? r.status : null,
+      plan: cleanLabel(r.plan)}));
+}
+export function normalizeKnjproBots(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter(r => r && NUM.test(String(r.id ?? '')))
+    .map(r => ({id: String(r.id),
+      company_id: r.company_id == null ? null : String(r.company_id),
+      name: cleanLabel(r.name),
+      status: typeof r.runtime_status === 'string' ? r.runtime_status
+        : typeof r.status === 'string' ? r.status : 'unknown',
+      enabled: r.enabled !== false}));
+}
+async function listAllKnjpro(fetchPage) {
+  const rows = [];
+  let after;
+  for (let page = 0; page < 5; page++) {
+    const result = await fetchPage(after);
+    rows.push(...(Array.isArray(result?.data) ? result.data : []));
+    after = result?.pagination?.next_after;
+    if (!after) break;
+  }
+  return rows;
+}
+const optionError = error => error?.status === 401 || error?.status === 403
+  ? 'forbidden_scope' : error?.status === 429 ? 'rate_limited' : 'unavailable';
+// client: createKnjproClient(). Returns normalized options plus per-resource
+// errors; never throws for a single resource failing.
+export async function fetchKnjproOptions(client) {
+  const [companies, bots, instances] = await Promise.allSettled([
+    listAllKnjpro(after => client.companies({limit: 100, after})),
+    listAllKnjpro(after => client.bots({limit: 100, after})),
+    listAllKnjpro(after => client.instances({limit: 100, after}))
+  ]);
+  const errors = {};
+  if (companies.status === 'rejected') errors.companies = optionError(companies.reason);
+  if (bots.status === 'rejected') errors.bots = optionError(bots.reason);
+  if (instances.status === 'rejected') errors.instances = optionError(instances.reason);
+  const botOptions = bots.status === 'fulfilled' ? normalizeKnjproBots(bots.value) : [];
+  let instanceOptions = instances.status === 'fulfilled'
+    ? filterKnjproInstances(instances.value, {}) : [];
+  // In KNJ the instance is the local bot (same ID). If the key lacks
+  // instances:read but can list bots, the bots are still valid instances.
+  let instancesFromBots = false;
+  if (!instanceOptions.length && botOptions.length) {
+    instancesFromBots = true;
+    instanceOptions = botOptions.map(b => ({id: b.id, bot_id: b.id,
+      company_id: b.company_id, name: b.name, status: b.status,
+      connected: b.status === 'connected', enabled: b.enabled}));
+    if (errors.instances) errors.instances = errors.instances + '_from_bots';
+  }
+  // Companies the token sees only through its bots (scoped key without
+  // companies:read): still offer them so the chain can start.
+  let companyOptions = companies.status === 'fulfilled'
+    ? normalizeKnjproCompanies(companies.value) : [];
+  if (!companyOptions.length && botOptions.length) {
+    const seen = new Map();
+    for (const b of botOptions) if (b.company_id && !seen.has(b.company_id))
+      seen.set(b.company_id, {id: b.company_id, name: null, status: null, plan: null});
+    companyOptions = [...seen.values()];
+    if (errors.companies) errors.companies = errors.companies + '_from_bots';
+  }
+  return {companies: companyOptions, bots: botOptions, instances: instanceOptions,
+    instances_from_bots: instancesFromBots, errors};
+}
