@@ -291,7 +291,8 @@ test('history sync: contacts, names, bot replies; idempotent; no unread inflatio
   };
   const cfg = {instance_id: '123'};
   const first = await syncKnjproHistory(company, {queryFn, client, cfg});
-  assert.deepEqual(first, {conversations: 1, messages: 2, stored: 2});
+  assert.deepEqual(first, {conversations: 1, messages: 2, stored: 2,
+    routing: {assigned: 0, general_queue: 0, no_agent: 0, skipped: 1}});
   assert.equal(state.contacts[0].name, 'María Pérez');
   assert.equal(state.messages[1].knjpro_origin, 'bot');
   assert.equal(state.conversations[0].unread_count, 0);

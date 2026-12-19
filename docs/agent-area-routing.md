@@ -34,6 +34,20 @@ ven sus conversaciones asignadas, como hasta ahora).
   conversación y en `crm_assignment_events`; el agente asignado recibe el
   aviso de mensaje nuevo con su nombre y área.
 
+## Cuándo clasifica
+
+- **Mensaje nuevo en vivo** (KNJ por webhook automático, Evolution,
+  BuilderBot, WhatsApp): clasifica al entrar y asigna el responsable.
+- **Historial importado de KNJ** (al guardar la configuración de una
+  empresa nueva o con «Sincronizar historial KNJ»): cada conversación
+  importada se clasifica una sola vez, en lote, por su último mensaje
+  entrante y el contexto reciente. Reimportar no cambia el responsable
+  si el área sigue siendo la misma.
+- **Reclasificación**: si un mensaje nuevo aclara otra área con confianza
+  suficiente, la conversación pasa al agente de esa área. Un mensaje
+  vago («gracias») no mueve el responsable. La asignación manual nunca
+  se pisa.
+
 ## Si no sabe
 
 - Sin confianza suficiente: **cola general** (sin responsable). Nunca

@@ -1,6 +1,6 @@
 import {createCipheriv, createDecipheriv, createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
-import {routeInboundByArea} from './agent-areas.js';
+import {routeInboundByArea, routeConversationsByArea} from './agent-areas.js';
 import {signedMediaPath} from './media-access.js';
 import {
   createKnjproClient, verifyKnjproSignature, normalizeKnjproWebhook,
@@ -319,8 +319,10 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
                : [identity.conversation_id, unread, event.created_at || null]);
   }
   const stored = Boolean(saved.rows[0]?.inserted ?? saved.rowCount > 0);
-  // Agent-area routing on live inbound only (history sync must not
-  // reassign old conversations). Never blocks ingestion.
+  // Agent-area routing on live inbound: classify by the chat content and
+  // assign the responsible agent (or general queue). History import routes
+  // once per conversation in batch after storing, below. Never blocks
+  // ingestion and never overrides a manual assignment.
   if (stored && touchNow && event.direction === 'inbound') {
     await routeInboundByArea({companyId, conversationId: identity.conversation_id,
       text: event.body, signal: event.routing || null}, queryFn);
@@ -516,6 +518,7 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
   const run = (async () => {
     const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
     let conversations = 0, messages = 0, stored = 0, after;
+    const toRoute = new Map();
     try {
       while (conversations < maxConversations) {
         const page = await ready.client.listConversations(ready.cfg.instance_id,
@@ -526,7 +529,11 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
           const identity = normalizeKnjproHistoryConversation(row);
           if (!identity) continue;
           conversations++;
-          await ensureKnjproContactConversation(companyId, identity, queryFn);
+          const ensured = await ensureKnjproContactConversation(companyId, identity, queryFn);
+          if (ensured?.conversation_id) {
+            toRoute.set(String(ensured.conversation_id),
+              {conversationId: ensured.conversation_id, text: '', signal: null});
+          }
           if (identity.phone && identity.paused !== null && identity.paused !== undefined) {
             await writeLocalAiState(companyId, identity.phone, identity.paused, true, null, queryFn)
               .catch(() => {});
@@ -541,6 +548,14 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
             messages++;
             const result = await storeKnjproEvent(companyId, event, {queryFn, countUnread: false});
             if (result.stored) stored++;
+            if (event.direction === 'inbound' && result.conversation_id) {
+              // Latest inbound wins for classification; routing runs once
+              // per conversation after the import, even if every message
+              // was already stored by an earlier sync.
+              toRoute.set(String(result.conversation_id),
+                {conversationId: result.conversation_id, text: event.body || '',
+                 signal: event.routing || null});
+            }
           }
         }
         after = page?.pagination?.next_after;
@@ -550,12 +565,19 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
       // Partial progress is real progress: report it instead of failing the
       // whole sync (and inviting an immediate full retry) on a KNJ 429.
       if (isKnjproRateLimited(e)) {
-        return {conversations, messages, stored, partial: true, rate_limited: true,
-          retry_after: e.retryAfter ?? null};
+        const routing = await routeConversationsByArea(
+          companyId, [...toRoute.values()], queryFn)
+          .catch(() => ({assigned: 0, general_queue: 0, no_agent: 0, skipped: toRoute.size}));
+        return {conversations, messages, stored, routing, partial: true,
+          rate_limited: true, retry_after: e.retryAfter ?? null};
       }
       throw e;
     }
-    return {conversations, messages, stored};
+    // Every imported chat gets a responsible by area, or general queue.
+    const routing = await routeConversationsByArea(
+      companyId, [...toRoute.values()], queryFn)
+      .catch(() => ({assigned: 0, general_queue: 0, no_agent: 0, skipped: toRoute.size}));
+    return {conversations, messages, stored, routing};
   })();
   historySyncState.set(companyId, {startedAt: now, pending: run});
   try { return await run; }
@@ -593,12 +615,21 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
       .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, normalized, null))
       .filter(Boolean)
       .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-    let stored = 0;
+    let stored = 0, latestInbound = null, conversationId = null;
     for (const event of items) {
       const result = await storeKnjproEvent(companyId, event, {queryFn: deps.queryFn || query, countUnread: false});
       if (result.stored) stored++;
+      if (result.conversation_id) conversationId = result.conversation_id;
+      if (event.direction === 'inbound') latestInbound = event;
     }
-    return {messages: items.length, stored};
+    const routing = conversationId
+      ? await routeConversationsByArea(companyId,
+          [{conversationId, text: latestInbound?.body || '',
+            signal: latestInbound?.routing || null}],
+          deps.queryFn || query)
+          .catch(() => ({assigned: 0, general_queue: 0, no_agent: 0, skipped: 1}))
+      : null;
+    return {messages: items.length, stored, routing};
   })();
   syncThrottle.set(throttleKey, {startedAt: now, pending: run});
   try { return await run; }
