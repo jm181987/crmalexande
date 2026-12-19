@@ -801,6 +801,8 @@ export function registerKnjproSend(app, auth) {
     try { external = await sendKnjproText(req.user.company_id, number, body.trim(), {pauseAi: true}); }
     catch (e) { return sendError(res, e); }
     const ai = await markKnjproAiPausedLocal(req.user.company_id, number, req.user.id);
+    const {markHumanReply} = await import('./human-takeover.js');
+    await markHumanReply({companyId: req.user.company_id, conversationId: req.params.id, userId: req.user.id}, query);
     const saved = await insertKnjproOutboundMessage(
       {conversationId: req.params.id, senderId: req.user.id, body: body.trim(), externalId: external, origin: 'human'});
     await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
@@ -879,6 +881,8 @@ export function registerKnjproSend(app, auth) {
     if (!number) return res.status(409).json({error: 'No se pudo identificar un número WhatsApp válido. Revisá el teléfono del contacto.'});
     try {
       const state = await setKnjproAiPaused(req.user.company_id, number, req.body.paused, req.user.id);
+      const {setAttentionMode} = await import('./human-takeover.js');
+      await setAttentionMode(query, {companyId: req.user.company_id, conversationId: req.params.id, mode: state.paused ? 'human' : 'ai', userId: req.user.id});
       const warnings = {
         knjpro_ai_pause_unsupported: 'KNJ todavía no expone la pausa por conversación; quedó registrada en el CRM y se aplicará cuando el endpoint esté disponible.',
         knjpro_ai_state_unverified: 'KNJ no confirmó el nuevo estado de la IA; verificá en unos segundos antes de asumir que cambió.',

@@ -33,6 +33,7 @@ import {createRequestCounter,routeTemplate} from './request-metrics.js';
 import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
+import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
@@ -136,7 +137,7 @@ const auth=asyncRoute(async(req,res,next)=>{
    let permissionRows=[];
    try{permissionRows=(await query('SELECT module_key,can_view,can_create,can_edit,can_delete FROM public.crm_user_module_permissions WHERE company_id=$1 AND user_id=$2',[req.user.company_id,req.user.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
    const {permissions}=resolvePermissions(req.user.role,permissionRows);
-   const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
+   const effectiveAction=(moduleKey==='conversations'&&((req.method==='POST'&&(/\/read$|\/messages$|\/knjpro-send$|\/knjpro-media-finish\/|\/knjpro-sync$|\/takeover$|\/release-ai$/.test(req.path)))||(req.method==='PUT'&&/\/knjpro-ai$/.test(req.path))))?'edit':action;
    if(!permissionAllows(permissions,moduleKey,effectiveAction))return res.status(403).json({error:'Sin permiso para esta acción',code:'USER_PERMISSION_DENIED',module:moduleKey,action:effectiveAction});
   }
  }
@@ -146,6 +147,7 @@ const auth=asyncRoute(async(req,res,next)=>{
 const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'?next():res.status(403).json({error:'Forbidden'});
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.status(403).json({error:'Forbidden'});
 registerAgentAreaRoutes(app,{auth,manager,query,asyncRoute});
+registerHumanTakeoverRoutes(app,{auth,query,asyncRoute});
 // Worker is disabled by default. Configure a private scheduler with a long bearer secret.
 app.post('/api/internal/automation-run',asyncRoute(async(req,res)=>{
  const expected=process.env.CAMPAIGN_WORKER_SECRET||'',provided=String(req.headers.authorization||'').replace(/^Bearer /,'');
@@ -917,6 +919,7 @@ app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)
  }
  let r;try{const areaRow=assignee?await query('SELECT agent_area FROM users WHERE id=$1 AND company_id=$2',[assignee,req.user.company_id]):{rows:[]};r=await query('UPDATE conversations SET assignee_id=$3,assignment_area=$4,assignment_source=$5,assignment_reason=$6,assignment_confidence=NULL,assignment_manual=$7,assignment_updated_at=now(),updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null,assignee?(areaRow.rows[0]?.agent_area||null):null,assignee?'manual':'general_queue',assignee?'Asignación manual':'Sin responsable: cola general',Boolean(assignee)]);if(r.rowCount)await query('INSERT INTO public.crm_assignment_events(company_id,conversation_id,assignee_id,area,source,reason) VALUES($1,$2,$3,$4,$5,$6)',[req.user.company_id,req.params.id,assignee||null,assignee?(areaRow.rows[0]?.agent_area||null):null,assignee?'manual':'general_queue',assignee?'Asignación manual':'Sin responsable: cola general']).catch(()=>{})}catch(e){if(e?.code!=='42703'&&e?.code!=='42P01')throw e;r=await query('UPDATE conversations SET assignee_id=$3,updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null])}
  if(!r.rowCount)return res.sendStatus(404);
+ if(!assignee)await releaseToAi({companyId:req.user.company_id,conversationId:req.params.id,user:req.user},query).catch(()=>null);
  if(assignee){
   try{
    const provider=await query('SELECT provider FROM public.crm_whatsapp_provider_settings WHERE company_id=$1',[req.user.company_id]);

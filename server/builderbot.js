@@ -40,6 +40,14 @@ async function fetchInboundDocument(url){
  if(content.subarray(0,5).toString()!=='%PDF-')throw Error('Downloaded file is not a PDF');
  return content;
 }
+// Pause/resume Sistema IA 2 for one number (blacklist). Returns null when
+// BuilderBot is not configured for the company (another AI attends).
+export async function setBuilderbotAiPaused(companyId,number,paused,userId,queryFn=query){
+ let cfg;try{cfg=await settings(companyId)}catch(e){if(e?.status===409)return{paused:null,remote_applied:false,configured:false};throw e}
+ await remote(cfg,'/blacklist','POST',{number,intent:paused?'add':'remove'});
+ try{await queryFn('INSERT INTO public.crm_builderbot_contact_ai(company_id,phone,paused,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(company_id,phone) DO UPDATE SET paused=EXCLUDED.paused,updated_by=EXCLUDED.updated_by,updated_at=now()',[companyId,number,paused,userId])}catch(e){if(!['42P01','42703'].includes(e?.code))throw e}
+ return{paused,remote_applied:true,configured:true};
+}
 export function registerBuilderbot(app,auth){
  app.get('/api/conversations/:id/builderbot-document/:mediaId',auth,wrap(async(req,res)=>{
   if(!uuid(req.params.id)||!uuid(req.params.mediaId))return res.sendStatus(404);
@@ -106,7 +114,7 @@ export function registerBuilderbot(app,auth){
   if(!/^\d{8,15}$/.test(number))return res.status(400).json({error:'Número de contacto inválido'});
   const consent=await query("SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=(SELECT contact_id FROM conversations WHERE id=$2 AND company_id=$1) AND channel='whatsapp'",[req.user.company_id,req.params.id]);
   if(consent.rows[0]?.opted_in===false)return res.status(409).json({error:'El contacto rechazó recibir mensajes de WhatsApp'});
-  try{const cfg=await settings(req.user.company_id);await remote(cfg,'/messages','POST',{number,messages:{content:body.trim()},checkIfExists:true});
+  try{await setBuilderbotAiPaused(req.user.company_id,number,true,req.user.id);const cfg=await settings(req.user.company_id);await remote(cfg,'/messages','POST',{number,messages:{content:body.trim()},checkIfExists:true});const {markHumanReply}=await import('./human-takeover.js');await markHumanReply({companyId:req.user.company_id,conversationId:req.params.id,userId:req.user.id},query);
    const saved=await query("INSERT INTO messages(conversation_id,sender_id,direction,body) VALUES($1,$2,'outbound',$3) RETURNING *",[req.params.id,req.user.id,body.trim()]);
    await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[req.params.id]);res.status(201).json(saved.rows[0]);
   }catch(e){err(res,e)}
@@ -196,7 +204,8 @@ export function registerBuilderbot(app,auth){
    await remote(cfg,'/blacklist','POST',{number,intent:req.body.paused?'add':'remove'});
   }catch(e){return err(res,e)}
   const result=await query('INSERT INTO public.crm_builderbot_contact_ai(company_id,phone,paused,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(company_id,phone) DO UPDATE SET paused=EXCLUDED.paused,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING paused,updated_at',[req.user.company_id,number,req.body.paused,req.user.id]);
-  res.json({ok:true,...result.rows[0],method:'blacklist',provider:'builderbot',chat_provider:'evolution'});
+  const {setAttentionMode}=await import('./human-takeover.js');await setAttentionMode(query,{companyId:req.user.company_id,conversationId:req.params.id,mode:req.body.paused?'human':'ai',userId:req.user.id});
+  res.json({ok:true,...result.rows[0],attention_mode:req.body.paused?'human':'ai',method:'blacklist',provider:'builderbot',chat_provider:'evolution'});
  }));
  app.get('/api/builderbot/webhook-events',auth,owner,wrap(async(req,res)=>{const r=await query('SELECT id,received_at,payload FROM public.crm_builderbot_webhook_events WHERE company_id=$1 ORDER BY id DESC LIMIT 50',[req.user.company_id]);res.json(r.rows)}));
 
