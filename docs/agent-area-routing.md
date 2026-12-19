@@ -24,9 +24,25 @@ ven sus conversaciones asignadas, como hasta ahora).
 
 - Clasifica con las **palabras clave por área** de la empresa sobre los
   últimos mensajes entrantes (sin acentos, frases pesan más).
+- **Solo áreas activas creadas por el usuario en esa empresa** son
+  destino válido de transferencia/asignación (Barão y Zarko no mezclan
+  listas). Ningún bot/IA (KNJ, BuilderBot, Evolution) crea áreas: si
+  nombra una no registrada o inactiva (ej. «cosméticos» en Barão), el
+  CRM la rechaza/ignora, registra el motivo visible
+  «área no registrada/inactiva: cosméticos», reevalúa contra las áreas
+  válidas y, si ninguna llega a 65%, deja el chat en cola general con
+  ese motivo. Bazar/Electrónicos solo asignan si están creadas y
+  activas. Al guardar **Configurar áreas** y al guardar la
+  **configuración/settings KNJ**, las áreas activas con su responsable
+  se sincronizan al bot (`conversation_settings.routing_areas` +
+  `routing_agents`). Las áreas de Barão son las creadas en Zarko (el
+  CRM) para la empresa Barão: esas, y no las de la empresa Zarko CRM,
+  son las que recibe el bot KNJ de Barão;
+  desactivar o borrar un área la saca del bot en esa sincronización.
 - Si el bot KNJ manda señal de routing en el webhook
   (`routing: {area, confidence}`, o `area`/`department`/`intent`), se
-  combina con las palabras clave.
+  combina con las palabras clave solo si el área es válida (activa y
+  creada en esa empresa).
 - Solo asigna si la coincidencia es **65% o más** (`>= 0.65`, fijo en
   todas las rutas: vivo, señal del bot, importado y reclasificación). Entre agentes del área: primero área principal, después
   secundaria; gana el de menos conversaciones abiertas.

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyConversation, chooseAreaAgent, chooseFallbackResponsible,
-  extractBotNamedArea, routeConversationByArea,
-  validateAgentAreaConfig, saveAgentAreaConfig, DEFAULT_AREA_RULES
+  extractBotNamedArea, extractRejectedBotArea, routeConversationByArea,
+  validateAgentAreaConfig, saveAgentAreaConfig, DEFAULT_AREA_RULES,
+  buildRoutingAgents, readRoutingAgents, registerAgentAreaRoutes
 } from '../server/agent-areas.js';
+import {syncRoutingAgentsToKnj} from '../server/knj-routing-sync.js';
 import {normalizeKnjproWebhook} from '../server/knjpro.js';
 
 test('classifier: confident keyword area, accents ignored', () => {
@@ -66,7 +68,8 @@ function fakeDb() {
        is_active: true, agent_area: 'Ventas', agent_secondary_areas: []}
     ],
     conversations: new Map(),
-    events: []
+    events: [],
+    ruleInserts: []
   };
   const queryFn = async (sql, params = []) => {
     const s = String(sql);
@@ -143,12 +146,24 @@ function fakeDb() {
       return {rowCount: 1, rows: []};
     }
     if (s.includes('DELETE FROM public.crm_agent_area_rules')) {
-      return {rowCount: 0, rows: []};
+      const keep = new Set((params[1] || []).map(k => String(k)));
+      const keyOf = name => String(name).normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      state.rules[params[0]] = (state.rules[params[0]] || [])
+        .filter(r => keep.has(keyOf(r.area)));
+      return {rowCount: 1, rows: []};
     }
     if (s.includes('INSERT INTO public.crm_agent_area_rules')) {
+      state.ruleInserts.push(params);
       const rules = state.rules[params[0]];
-      if (rules && !rules.some(r => r.area === params[2])) {
-        rules.push({area: params[2], keywords: params[3], enabled: true, priority: 10});
+      const existing = rules?.find(r => r.area === params[2]);
+      if (rules && !existing) {
+        rules.push({area: params[2], keywords: params[3],
+          enabled: params[4] !== false, priority: params[5] ?? 10});
+      } else if (existing && params.length > 4) {
+        existing.keywords = params[3];
+        existing.enabled = params[4] !== false;
+        existing.priority = params[5] ?? existing.priority;
       }
       return {rowCount: 1, rows: []};
     }
@@ -161,7 +176,7 @@ function fakeDb() {
       }
       return {rowCount: user ? 1 : 0, rows: []};
     }
-    if (s.includes("role='agent'") && s.includes('FROM users WHERE')) {
+    if (s.includes("role='agent'") && s.includes('FROM users')) {
       const rows = state.users.filter(u => u.company_id === params[0] &&
         u.role === 'agent');
       return {rowCount: rows.length, rows};
@@ -287,22 +302,36 @@ test('agent areas must match a registered company area, normalized', () => {
 });
 
 
-test('TV signal creates Electrónicos area and assigns its responsible', async () => {
+test('TV signal to uncreated Electrónicos: no create, no assign, queue+reason; active created assigns', async () => {
   const {state, queryFn} = fakeDb();
-  state.rules['co-a'] = DEFAULT_AREA_RULES.filter(r => r.area !== 'Electrónicos');
+  state.rules['co-a'] = DEFAULT_AREA_RULES.filter(r => r.area !== 'Electrónicos')
+    .map(r => ({...r}));
   state.users.push({id: 'a-electronicos', company_id: 'co-a', name: 'Elena Electrónicos',
     role: 'agent', is_active: true, agent_area: 'Electrónicos', agent_secondary_areas: []});
   const c = conv(state, 'co-a', 'conv-tv');
   const r = await routeConversationByArea(
     {companyId: 'co-a', conversationId: 'conv-tv', text: 'Quiero consultar por una TV',
      signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
-  assert.equal(r.routed, true);
-  assert.equal(r.area, 'Electrónicos');
+  assert.equal(r.routed, false);
+  assert.equal(r.rejected_area, 'Electrónicos');
+  assert.equal(c.assignee_id, null, 'agent of an uncreated area is not assigned');
+  assert.equal(c.assignment_area, null);
+  assert.equal(c.assignment_source, 'general_queue');
+  assert.match(c.assignment_reason,
+    /área no registrada\/inactiva: Electrónicos · cola general/);
+  assert.equal(state.ruleInserts.length, 0, 'bot routing never inserts an area');
+  assert.ok(!state.rules['co-a'].some(rule => rule.area === 'Electrónicos'),
+    'area was not created automatically');
+  // User creates + activates it in Configurar áreas: now it assigns.
+  state.rules['co-a'].push({area: 'Electrónicos', enabled: true, priority: 20,
+    keywords: ['tv']});
+  const r2 = await routeConversationByArea(
+    {companyId: 'co-a', conversationId: 'conv-tv', text: 'Quiero consultar por una TV',
+     signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
+  assert.equal(r2.routed, true);
+  assert.equal(r2.area, 'Electrónicos');
   assert.equal(c.assignee_id, 'a-electronicos');
-  assert.ok(state.rules['co-a'].some(rule => rule.area === 'Electrónicos'),
-    'area becomes selectable for the company');
 });
-
 
 test('threshold is exactly >=65% even if DB/client tried another value', async () => {
   const {state, queryFn} = fakeDb();
@@ -412,22 +441,100 @@ test('no agents at all: owner of the company takes >=65%, never other company', 
   ]).id, 'y');
 });
 
-test('bot reply naming Bazar mandates over comprar->Ventas, creates selectable area', async () => {
+test('bot reply naming uncreated Bazar: rejected, reevaluates valid Ventas, never creates Bazar', async () => {
   const {state, queryFn} = fakeDb();
-  state.rules['co-a'] = [...DEFAULT_AREA_RULES];
+  state.rules['co-a'] = DEFAULT_AREA_RULES.map(r => ({...r}));
   const c = conv(state, 'co-a', 'conv-bazar');
   const r = await routeConversationByArea({companyId: 'co-a',
     conversationId: 'conv-bazar', text: 'quiero comprar, ¿precio?',
     botText: '¡Perfecto! Te derivo al sector de Bazar para ayudarte.'}, queryFn);
-  assert.equal(r.routed, true);
-  assert.equal(r.area, 'Bazar');
-  assert.equal(c.assignment_area, 'Bazar', 'badge area is Bazar, not Ventas');
-  assert.ok(c.assignee_id, 'responsible assigned even with no Bazar agent');
-  assert.equal(c.assignment_source, 'area_fallback');
+  assert.equal(r.routed, true, 'valid area re-evaluation still assigns');
+  assert.equal(r.area, 'Ventas', 'badge area is the valid area, not Bazar');
+  assert.equal(r.rejected_area, 'Bazar');
+  assert.equal(c.assignment_area, 'Ventas');
+  assert.equal(c.assignee_id, 'a-ventas');
+  assert.match(c.assignment_reason, /área no registrada\/inactiva: Bazar \(ignorada\)/);
+  assert.equal(state.ruleInserts.length, 0);
+  assert.ok(!state.rules['co-a'].some(rule => rule.area === 'Bazar'),
+    'Bazar was not created automatically');
+});
+
+test('Barão cosméticos: bot transfer to uncreated area queues with visible reason', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = [
+    {area: 'Bazar', enabled: true, priority: 10, keywords: ['bazar']},
+    {area: 'Electrónicos', enabled: true, priority: 20, keywords: ['tv']}];
+  const c = conv(state, 'co-a', 'conv-cosmeticos');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-cosmeticos', text: 'ola, tudo bem?',
+    botText: 'Vou te transferir para o setor de cosméticos.',
+    signal: {area: 'cosméticos', confidence: 0.95}}, queryFn);
+  assert.equal(r.routed, false);
+  assert.equal(r.reason, 'general_queue');
+  assert.equal(r.rejected_area, 'cosméticos');
+  assert.equal(c.assignee_id, null);
+  assert.equal(c.assignment_area, null);
+  assert.equal(c.assignment_source, 'general_queue');
+  assert.equal(c.assignment_reason,
+    'área no registrada/inactiva: cosméticos · cola general');
+  assert.equal(state.ruleInserts.length, 0, 'cosméticos never created');
+  assert.ok(state.events.some(e => /cosméticos/.test(e[5])),
+    'rejected attempt recorded in assignment events');
+  assert.equal(extractBotNamedArea('Te derivo al sector de cosméticos.',
+    state.rules['co-a']), null);
+  assert.equal(extractRejectedBotArea('Te derivo al sector de cosméticos.',
+    state.rules['co-a']), 'cosméticos');
+});
+
+test('inactive area: bot signal and bot reply are rejected, never reactivated', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = [
+    {area: 'Electrónicos', enabled: false, priority: 20, keywords: ['tv']},
+    {area: 'Ventas', enabled: true, priority: 10, keywords: ['precio', 'comprar']}];
+  state.users.push({id: 'a-electronicos', company_id: 'co-a',
+    name: 'Elena Electrónicos', role: 'agent', is_active: true,
+    agent_area: 'Electrónicos', agent_secondary_areas: []});
+  const c = conv(state, 'co-a', 'conv-inactive');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-inactive', text: 'consulta',
+    botText: 'Te derivo al sector de Electrónicos.',
+    signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
+  assert.equal(r.routed, false);
+  assert.equal(c.assignee_id, null);
   assert.match(c.assignment_reason,
-    /Bazar \d+% · sin agente del área, asignado a .+ por disponibilidad/);
-  assert.ok(state.rules['co-a'].some(rule => rule.area === 'Bazar'),
-    'Bazar becomes selectable in Configurar áreas');
+    /área no registrada\/inactiva: Electrónicos · cola general/);
+  assert.equal(state.rules['co-a'][0].enabled, false, 'stays inactive');
+  assert.equal(state.ruleInserts.length, 0);
+  const d = classifyConversation({text: 'una tv', rules: state.rules['co-a']});
+  assert.equal(d, null,
+    'keywords of an inactive area never classify/assign');
+});
+
+test('companies never mix area lists: Bazar only where created+active', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = [{area: 'Ventas', enabled: true, priority: 10,
+    keywords: ['precio', 'comprar']}];
+  state.rules['co-b'] = [{area: 'Bazar', enabled: true, priority: 10,
+    keywords: ['bazar']}];
+  state.users.push({id: 'b-bazar', company_id: 'co-b', name: 'Beto Bazar',
+    role: 'agent', is_active: true, agent_area: 'Bazar',
+    agent_secondary_areas: []});
+  const a = conv(state, 'co-a', 'conv-a-bazar');
+  const ra = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-a-bazar', text: 'hola',
+    botText: 'Te derivo al sector de Bazar.',
+    signal: {area: 'Bazar', confidence: 0.9}}, queryFn);
+  assert.equal(ra.routed, false, 'co-a has no Bazar: rejected there');
+  assert.equal(a.assignee_id, null);
+  assert.match(a.assignment_reason, /área no registrada\/inactiva: Bazar/);
+  const b = conv(state, 'co-b', 'conv-b-bazar');
+  const rb = await routeConversationByArea({companyId: 'co-b',
+    conversationId: 'conv-b-bazar', text: 'hola',
+    botText: 'Te derivo al sector de Bazar.',
+    signal: {area: 'Bazar', confidence: 0.9}}, queryFn);
+  assert.equal(rb.routed, true, 'co-b created+active Bazar assigns');
+  assert.equal(b.assignee_id, 'b-bazar');
+  assert.equal(state.ruleInserts.length, 0);
 });
 
 test('bot-named registered areas mandate generally: Bazar, Juguetería, Perfumería', async () => {
@@ -453,12 +560,24 @@ test('bot-named registered areas mandate generally: Bazar, Juguetería, Perfumer
     assert.equal(c.assignment_source, 'area');
     assert.ok(r.confidence >= 0.65);
   }
-  assert.equal(extractBotNamedArea('Te derivo al sector de Librería.', []), 'Librería');
+  assert.equal(extractBotNamedArea('Te derivo al sector de Librería.', []), null,
+    'unregistered sector is never a valid target');
+  assert.equal(extractRejectedBotArea('Te derivo al sector de Librería.', []),
+    'Librería');
   assert.equal(extractBotNamedArea('Gracias por escribirnos.', DEFAULT_AREA_RULES), null);
   const d = classifyConversation({text: 'quiero comprar precio',
     rules: DEFAULT_AREA_RULES, signal: {area: 'Bazar', confidence: 0.86}});
-  assert.equal(d.area, 'Bazar', 'bot signal also mandates over keywords');
-  assert.equal(d.confidence, 0.86);
+  assert.equal(d.area, 'Ventas',
+    'unregistered bot signal is ignored and valid keywords re-evaluate');
+  assert.equal(d.rejected_area, 'Bazar');
+  assert.ok(d.confidence >= 0.65);
+  const registered = classifyConversation({text: 'quiero comprar precio',
+    rules: [...DEFAULT_AREA_RULES,
+      {area: 'Bazar', enabled: true, priority: 10, keywords: ['bazar']}],
+    signal: {area: 'Bazar', confidence: 0.86}});
+  assert.equal(registered.area, 'Bazar',
+    'active created area signal mandates over keywords');
+  assert.equal(registered.confidence, 0.86);
 });
 
 test('saving areas reassigns existing queue and fallback to the loaded agent', async () => {
@@ -499,4 +618,123 @@ test('manual assignment wins even when the bot names another sector', async () =
   assert.equal(r.reason, 'manual');
   assert.equal(c.assignee_id, 'a-soporte');
   assert.equal(c.assignment_area, 'Soporte');
+});
+
+test('routing_agents sync: only active created areas with real responsible', async () => {
+  const rules = [
+    {area: 'Bazar', enabled: true, priority: 10, keywords: ['bazar']},
+    {area: 'Electrónicos', enabled: true, priority: 20, keywords: ['tv']},
+    {area: 'Cosméticos', enabled: false, priority: 10, keywords: ['crema']},
+    {area: 'Sin Agente', enabled: true, priority: 5, keywords: ['x']}];
+  const agents = [
+    {id: 'a1', name: 'Ana Pérez', role: 'agent', is_active: true,
+     agent_area: 'Bazar', agent_secondary_areas: ['Electrónicos']},
+    {id: 'a2', name: 'Elena Ríos', role: 'agent', is_active: true,
+     agent_area: 'Electrónicos', agent_secondary_areas: []},
+    {id: 'a3', name: 'Ceci', role: 'agent', is_active: true,
+     agent_area: 'Cosméticos', agent_secondary_areas: []}];
+  assert.deepEqual(buildRoutingAgents(rules, agents), [
+    {area: 'Bazar', agent_name: 'Ana Pérez', agent_id: 'a1'},
+    {area: 'Electrónicos', agent_name: 'Elena Ríos', agent_id: 'a2'}],
+    'inactive Cosméticos and agent-less area are not informed to the bot');
+  // Deleting Bazar (rule gone) removes it from the directory.
+  assert.deepEqual(buildRoutingAgents(rules.slice(1), agents), [
+    {area: 'Electrónicos', agent_name: 'Elena Ríos', agent_id: 'a2'}]);
+
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = rules.map(r => ({...r}));
+  state.users = agents.map(a => ({...a, company_id: 'co-a'}));
+  assert.deepEqual((await readRoutingAgents('co-a', queryFn)).map(r => r.area),
+    ['Bazar', 'Electrónicos']);
+  const calls = [];
+  const synced = await syncRoutingAgentsToKnj('co-a', queryFn, {
+    token: 't'.repeat(64), botId: '4', enabled: true,
+    createClient: () => ({updateSettings: async (botId, patch) => {
+      calls.push([botId, patch]); return {data: {}}; }})});
+  assert.equal(synced.status, 'synced');
+  assert.deepEqual(calls, [['4', {conversation_settings: {
+    routing_areas: ['Bazar', 'Electrónicos', 'Sin Agente'],
+    routing_agents: [
+      {area: 'Bazar', agent_name: 'Ana Pérez', agent_id: 'a1'},
+      {area: 'Electrónicos', agent_name: 'Elena Ríos', agent_id: 'a2'}]}}]],
+    'routing_areas lists every active created area, even without agent');
+  assert.deepEqual(synced.routing_areas, ['Bazar', 'Electrónicos', 'Sin Agente']);
+  const notConfigured = await syncRoutingAgentsToKnj('co-a', queryFn, {
+    companyConfig: async () => null});
+  assert.equal(notConfigured.status, 'not_configured');
+  assert.deepEqual(notConfigured.areas, ['Bazar', 'Electrónicos', 'Sin Agente']);
+});
+
+test('saving Configurar áreas syncs active areas to KNJ and reports it', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = DEFAULT_AREA_RULES.map(r => ({...r}));
+  const routes = {}, app = {};
+  for (const m of ['get', 'put']) app[m] = (path, ...h) => { routes[m + ' ' + path] = h; };
+  const syncCalls = [];
+  registerAgentAreaRoutes(app, {
+    auth: (req, res, next) => next(),
+    manager: (req, res, next) => next(),
+    query: queryFn,
+    asyncRoute: fn => fn,
+    syncRoutingAgents: async companyId => {
+      syncCalls.push(companyId);
+      return {status: 'synced', areas: ['Ventas']};
+    }});
+  const req = {user: {id: 'owner-1', role: 'owner', company_id: 'co-a'},
+    body: {enabled: true, rules: DEFAULT_AREA_RULES,
+      agents: [{id: 'a-ventas', area: 'Ventas', secondary_areas: []}]}};
+  let body = null;
+  const res = {status() { return this; }, json(b) { body = b; return this; }};
+  const handlers = routes['put /api/agent-areas'];
+  await handlers[handlers.length - 1](req, res);
+  assert.deepEqual(syncCalls, ['co-a']);
+  assert.deepEqual(body.knj_routing_sync, {status: 'synced', areas: ['Ventas']});
+});
+
+test('Barão vs Zarko CRM: each bot only receives its own company areas', async () => {
+  const {state, queryFn} = fakeDb();
+  // Areas created in Zarko (the CRM) under each company: Barão has
+  // Bazar/Electrónicos (+ Cosméticos inactive, never created active);
+  // the Zarko CRM company has Ventas/Soporte. Lists must never mix.
+  state.rules['barao'] = [
+    {area: 'Bazar', enabled: true, priority: 10, keywords: ['bazar']},
+    {area: 'Electrónicos', enabled: true, priority: 20, keywords: ['tv']},
+    {area: 'Cosméticos', enabled: false, priority: 10, keywords: ['crema']}];
+  state.rules['zarko-crm'] = [
+    {area: 'Ventas', enabled: true, priority: 10, keywords: ['precio']},
+    {area: 'Soporte', enabled: true, priority: 10, keywords: ['error']}];
+  state.users = [
+    {id: 'barao-ana', company_id: 'barao', name: 'Ana Barão', role: 'agent',
+     is_active: true, agent_area: 'Bazar', agent_secondary_areas: ['Electrónicos']},
+    {id: 'zarko-victor', company_id: 'zarko-crm', name: 'Víctor Zarko',
+     role: 'agent', is_active: true, agent_area: 'Ventas',
+     agent_secondary_areas: ['Soporte']}];
+  const calls = [];
+  const createClient = () => ({updateSettings: async (botId, patch) => {
+    calls.push([botId, patch]); return {data: {}}; }});
+  const barao = await syncRoutingAgentsToKnj('barao', queryFn,
+    {token: 't'.repeat(64), botId: '4', enabled: true, createClient});
+  const zarko = await syncRoutingAgentsToKnj('zarko-crm', queryFn,
+    {token: 't'.repeat(64), botId: '3', enabled: true, createClient});
+  assert.equal(barao.status, 'synced');
+  assert.deepEqual(barao.routing_areas, ['Bazar', 'Electrónicos'],
+    'Barão bot receives only areas created for Barão in Zarko');
+  assert.deepEqual(zarko.routing_areas, ['Ventas', 'Soporte']);
+  assert.deepEqual(calls, [
+    ['4', {conversation_settings: {
+      routing_areas: ['Bazar', 'Electrónicos'],
+      routing_agents: [
+        {area: 'Bazar', agent_name: 'Ana Barão', agent_id: 'barao-ana'},
+        {area: 'Electrónicos', agent_name: 'Ana Barão', agent_id: 'barao-ana'}]}}],
+    ['3', {conversation_settings: {
+      routing_areas: ['Ventas', 'Soporte'],
+      routing_agents: [
+        {area: 'Ventas', agent_name: 'Víctor Zarko', agent_id: 'zarko-victor'},
+        {area: 'Soporte', agent_name: 'Víctor Zarko', agent_id: 'zarko-victor'}]}}]]);
+  assert.ok(!JSON.stringify(calls[0]).includes('Ventas'),
+    'Zarko CRM areas never reach Barão bot');
+  assert.ok(!JSON.stringify(calls[0]).toLowerCase().includes('cosm'),
+    'inactive/uncreated cosméticos never reaches Barão bot');
+  assert.ok(!JSON.stringify(calls[1]).includes('Bazar'),
+    'Barão areas never reach Zarko CRM bot');
 });

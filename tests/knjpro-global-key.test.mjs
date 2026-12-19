@@ -85,6 +85,16 @@ function harness() {
       if (row) { row.webhook_url = params[1]; row.webhook_secret_encrypted = params[2]; }
       return {rowCount: row ? 1 : 0, rows: []};
     }
+    if (/crm_agent_area_rules/.test(sql)) {
+      // Barão user-created active areas (cosméticos was never created).
+      return {rowCount: 1, rows: [{area: 'Bazar', keywords: ['bazar'],
+        enabled: true, priority: 10}]};
+    }
+    if (/FROM users/.test(sql) && /agent_area/.test(sql)) {
+      return {rowCount: 1, rows: [{id: 'agent-ana', name: 'Ana Pérez',
+        role: 'agent', is_active: true, agent_area: 'Bazar',
+        agent_secondary_areas: []}]};
+    }
     if (/FROM public\.crm_knjpro_settings WHERE company_id=\$1/.test(sql)) {
       const row = settings.get(params[0]);
       return {rowCount: row ? 1 : 0, rows: row ? [row] : []};
@@ -188,9 +198,19 @@ test('global key lists Zarko+Barão, choosing Barão/bot 4 saves and operates it
   const client = fakeKnj(h.calls)({token: cfg.token});
   await sendKnjproMessage('crm-a', {to: '59894920949', type: 'text', text: 'Hola'},
     {cfg, client});
+  // Saving KNJ config and settings syncs only active user-created
+  // areas (routing_agents) to Barão bot 4; cosméticos is never pushed.
+  const routingAgents = [{area: 'Bazar', agent_name: 'Ana Pérez',
+    agent_id: 'agent-ana'}];
   assert.deepEqual(h.calls, [['getWebhook', '4'], ['setWebhook', '4'],
+    ['updateSettings', '4',
+      {conversation_settings: {routing_areas: ['Bazar'],
+        routing_agents: routingAgents}}],
     ['instance', '4'], ['settings', '4'],
-    ['updateSettings', '4', {ai_enabled: false}], ['setWebhook', '4'],
+    ['updateSettings', '4', {ai_enabled: false,
+      conversation_settings: {routing_areas: ['Bazar'],
+        routing_agents: routingAgents}}],
+    ['setWebhook', '4'],
     ['sendMessage', '4', '59894920949']]);
 });
 
@@ -215,7 +235,12 @@ test('isolation: another CRM company cannot take Barão, operates only its own',
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   await h.call('get /api/knjpro/status', ownerB);
   await h.call('get /api/knjpro/status', ownerA);
-  assert.deepEqual(h.calls, [['getWebhook', '4'], ['setWebhook', '4'], ['getWebhook', '3'], ['setWebhook', '3'], ['instance', '3'], ['instance', '4']]);
+  const routingSync = botId => ['updateSettings', botId,
+    {conversation_settings: {routing_areas: ['Bazar'], routing_agents: [
+      {area: 'Bazar', agent_name: 'Ana Pérez', agent_id: 'agent-ana'}]}}];
+  assert.deepEqual(h.calls, [['getWebhook', '4'], ['setWebhook', '4'],
+    routingSync('4'), ['getWebhook', '3'], ['setWebhook', '3'],
+    routingSync('3'), ['instance', '3'], ['instance', '4']]);
   // Mismatched company/bot (Zarko company + Barão bot) is rejected, A unchanged.
   r = await h.call('put /api/knjpro/config', ownerA,
     {confirm: true, knj_company_id: '2', bot_id: '4', instance_id: '4', enabled: true});
@@ -265,7 +290,11 @@ test('limited key keeps working: only its company, scope=company', async () => {
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   assert.equal(r.body.key_scope, 'company');
   await h.call('get /api/knjpro/status', ownerB);
-  assert.deepEqual(h.calls, [['getWebhook', '3'], ['setWebhook', '3'], ['instance', '3']]);
+  assert.deepEqual(h.calls, [['getWebhook', '3'], ['setWebhook', '3'],
+    ['updateSettings', '3', {conversation_settings: {routing_areas: ['Bazar'],
+      routing_agents: [
+        {area: 'Bazar', agent_name: 'Ana Pérez', agent_id: 'agent-ana'}]}}],
+    ['instance', '3']]);
   // Limited key cannot pick Barão even by hand-typing IDs.
   r = await h.call('put /api/knjpro/config', ownerB,
     {confirm: true, knj_company_id: '5', bot_id: '4', instance_id: '4', enabled: true});

@@ -34,6 +34,14 @@ test('settings patch whitelist drops unknown fields',()=>{
  assert.deepEqual(validateSettingsPatch({ai_enabled:true,evil:1,conversation_settings:{memoryEnabled:true,hack:true,followupHours:24}}),
   {ai_enabled:true,conversation_settings:{memoryEnabled:true,followupHours:24}});
  assert.throws(()=>validateSettingsPatch({ai_enabled:'yes'}));
+ assert.deepEqual(validateSettingsPatch({conversation_settings:{routing_agents:[{area:' Bazar ',agent_name:' Ana Pérez ',agent_id:'a1'},{area:'bazar',agent_name:'Otra'}]}}),
+  {conversation_settings:{routing_agents:[{area:'Bazar',agent_name:'Ana Pérez',agent_id:'a1'}]}});
+ assert.throws(()=>validateSettingsPatch({conversation_settings:{routing_agents:[{area:'Cosméticos'}]}}));
+ assert.throws(()=>validateSettingsPatch({conversation_settings:{routing_agents:'Bazar'}}));
+ assert.deepEqual(validateSettingsPatch({conversation_settings:{routing_areas:[' Bazar ','Electrónicos','bazar']}}),
+  {conversation_settings:{routing_areas:['Bazar','Electrónicos']}});
+ assert.throws(()=>validateSettingsPatch({conversation_settings:{routing_areas:['Bazar',42]}}));
+ assert.throws(()=>validateSettingsPatch({conversation_settings:{routing_areas:'Bazar'}}));
  assert.throws(()=>validateSettingsPatch({}));
 });
 test('config requires confirmation and valid ids/token',()=>{
