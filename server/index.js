@@ -34,6 +34,7 @@ import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
+import {reactivateConversation,startAiReactivationScheduler} from './ai-reactivation.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
@@ -137,7 +138,8 @@ const auth=asyncRoute(async(req,res,next)=>{
 const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'?next():res.status(403).json({error:'Forbidden'});
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.status(403).json({error:'Forbidden'});
 registerAgentAreaRoutes(app,{auth,manager,query,asyncRoute});
-registerHumanTakeoverRoutes(app,{auth,query,asyncRoute});
+registerHumanTakeoverRoutes(app,{auth,query,asyncRoute,
+ onRelease:req=>reactivateConversation({companyId:req.user.company_id,conversationId:req.params.id,user:req.user,trigger:'manual',force:true},query)});
 // Worker is disabled by default. Configure a private scheduler with a long bearer secret.
 app.post('/api/internal/automation-run',asyncRoute(async(req,res)=>{
  const expected=process.env.CAMPAIGN_WORKER_SECRET||'',provided=String(req.headers.authorization||'').replace(/^Bearer /,'');
@@ -1062,6 +1064,10 @@ if(!secret)console.warn('Set JWT_SECRET before enabling authentication');
 if (process.env.VERCEL !== '1') app.listen(Number(process.env.PORT||3001),'0.0.0.0',()=>{
  console.log('Alexandre CRM server started');
  startAutomationScheduler();
+ // Global AI reactivation: customer waiting >10 min in human-paused or
+ // queued chats returns to the AI (may transfer >=65% to an active
+ // area). One bounded sweep/minute, sequential, no frontend polling.
+ startAiReactivationScheduler({query,withTenant:(companyId,fn)=>tenantContext.run({companyId},fn)});
  if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED==='true'){
   let running=false;
   const run=async()=>{

@@ -903,6 +903,22 @@ export function registerKnjproSend(app, auth) {
       const state = await setKnjproAiPaused(req.user.company_id, number, req.body.paused, req.user.id);
       const {setAttentionMode} = await import('./human-takeover.js');
       await setAttentionMode(query, {companyId: req.user.company_id, conversationId: req.params.id, mode: state.paused ? 'human' : 'ai', userId: req.user.id});
+      // Manual reactivation: global rule (attend pending, may transfer
+      // >=65% to an active area, visible notice). KNJ already unpaused
+      // above, so it is skipped in the all-provider unpause.
+      let reactivation = null;
+      if (req.body.paused === false && state.paused === false) {
+        try {
+          const {reactivateConversation} = await import('./ai-reactivation.js');
+          reactivation = await reactivateConversation(
+            {companyId: req.user.company_id, conversationId: req.params.id,
+             user: req.user, trigger: 'manual', force: true},
+            query, {skipKnjpro: true});
+        } catch (e) {
+          console.warn('[ai-reactivation] manual resume skipped:',
+            e?.code || e?.message);
+        }
+      }
       const warnings = {
         knjpro_ai_pause_unsupported: 'KNJ todavía no expone la pausa por conversación; quedó registrada en el CRM y se aplicará cuando el endpoint esté disponible.',
         knjpro_ai_state_unverified: 'KNJ no confirmó el nuevo estado de la IA; verificá en unos segundos antes de asumir que cambió.',
@@ -914,6 +930,7 @@ export function registerKnjproSend(app, auth) {
         global_ai_enabled: state.global_ai_enabled ?? null,
         effective_ai_enabled: state.effective_ai_enabled ?? null,
         provider: 'knjpro', chat_provider: 'knjpro', method: 'conversation_ai',
+        ...(reactivation ? {reactivation} : {}),
         ...(state.code && warnings[state.code] ? {warning: warnings[state.code]} : {})});
     } catch (e) { return sendError(res, e); }
   }));

@@ -47,6 +47,14 @@ export async function setBuilderbotAiPaused(companyId,number,paused,userId,query
  try{await queryFn('INSERT INTO public.crm_builderbot_contact_ai(company_id,phone,paused,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(company_id,phone) DO UPDATE SET paused=EXCLUDED.paused,updated_by=EXCLUDED.updated_by,updated_at=now()',[companyId,number,paused,userId])}catch(e){if(!['42P01','42703'].includes(e?.code))throw e}
  return{paused,remote_applied:true,configured:true};
 }
+// Send one bot-side text on Sistema IA 2 (derivation notice after AI
+// reactivation/transfer), recorded in the thread. Never pauses the AI.
+export async function sendBuilderbotText(companyId,number,text,conversationId){
+ const cfg=await settings(companyId);
+ await remote(cfg,'/messages','POST',{number,messages:{content:text},checkIfExists:true});
+ await query("INSERT INTO messages(conversation_id,direction,body) VALUES($1,'outbound',$2)",[conversationId,text]);
+ await query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND company_id=$2',[conversationId,companyId]);
+}
 export function registerBuilderbot(app,auth){
  app.get('/api/conversations/:id/builderbot-document/:mediaId',auth,wrap(async(req,res)=>{
   if(!uuid(req.params.id)||!uuid(req.params.mediaId))return res.sendStatus(404);
@@ -206,7 +214,12 @@ export function registerBuilderbot(app,auth){
   }catch(e){return err(res,e)}
   const result=await query('INSERT INTO public.crm_builderbot_contact_ai(company_id,phone,paused,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(company_id,phone) DO UPDATE SET paused=EXCLUDED.paused,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING paused,updated_at',[req.user.company_id,number,req.body.paused,req.user.id]);
   const {setAttentionMode}=await import('./human-takeover.js');await setAttentionMode(query,{companyId:req.user.company_id,conversationId:req.params.id,mode:req.body.paused?'human':'ai',userId:req.user.id});
-  res.json({ok:true,...result.rows[0],attention_mode:req.body.paused?'human':'ai',method:'blacklist',provider:'builderbot',chat_provider:'evolution'});
+  // Manual reactivation: global rule (attend pending, may transfer
+  // >=65% to an active area, visible notice). BuilderBot already
+  // unpaused above, so it is skipped in the all-provider unpause.
+  let reactivation=null;
+  if(req.body.paused===false){try{const {reactivateConversation}=await import('./ai-reactivation.js');reactivation=await reactivateConversation({companyId:req.user.company_id,conversationId:req.params.id,user:req.user,trigger:'manual',force:true},query,{skipBuilderbot:true})}catch(e){console.warn('[ai-reactivation] manual resume skipped:',e?.code||e?.message)}}
+  res.json({ok:true,...result.rows[0],attention_mode:req.body.paused?'human':'ai',method:'blacklist',provider:'builderbot',chat_provider:'evolution',...(reactivation?{reactivation}:{})});
  }));
  app.get('/api/builderbot/webhook-events',auth,owner,wrap(async(req,res)=>{const r=await query('SELECT id,received_at,payload FROM public.crm_builderbot_webhook_events WHERE company_id=$1 ORDER BY id DESC LIMIT 50',[req.user.company_id]);res.json(r.rows)}));
 

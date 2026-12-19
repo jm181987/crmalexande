@@ -5,8 +5,10 @@
 // Applies to whichever AI attends: KNJ BOT CLOUD (per-conversation pause
 // in KNJ + local table) and BuilderBot/Sistema IA 2 on Plataforma/
 // Evolution (blacklist + local table). Both stores are written so a
-// provider switch never revives the AI mid-takeover. Manual wins: only
-// an explicit reactivate/unassign returns the chat to the AI.
+// provider switch never revives the AI mid-takeover. Manual wins while
+// the human attends; the chat returns to the AI on explicit reactivate/
+// unassign, or automatically after >10 min with the customer waiting
+// (server/ai-reactivation.js, which also re-routes the pending message).
 // Everything is scoped by company_id; agents only touch their own chats.
 
 const missingSchema = e => ['42P01', '42703'].includes(e?.code);
@@ -67,7 +69,11 @@ export async function setAllAiPaused({companyId, phone, paused, userId},
   if (!number) { result.warnings.push('invalid_phone'); return result; }
   await writeLocalPause(queryFn, 'crm_knjpro_contact_ai', companyId, number, paused, userId);
   await writeLocalPause(queryFn, 'crm_builderbot_contact_ai', companyId, number, paused, userId);
-  try {
+  if (deps.skipKnjpro) {
+    // Caller already unpaused KNJ (toggle endpoint): do not repeat the
+    // external request.
+    result.knj = {paused, remote_applied: true, skipped: true};
+  } else try {
     const setKnj = deps.setKnjproAiPaused ||
       (await import('./knjpro-messaging.js')).setKnjproAiPaused;
     const state = await setKnj(companyId, number, paused, userId, {queryFn});
@@ -80,7 +86,9 @@ export async function setAllAiPaused({companyId, phone, paused, userId},
     }
     result.knj = {paused: null, remote_applied: false};
   }
-  try {
+  if (deps.skipBuilderbot) {
+    result.builderbot = {paused, remote_applied: true, skipped: true};
+  } else try {
     const setBb = deps.setBuilderbotAiPaused ||
       (await import('./builderbot.js')).setBuilderbotAiPaused;
     const state = await setBb(companyId, number, paused, userId, queryFn);
@@ -163,7 +171,7 @@ export async function markHumanReply({companyId, conversationId, userId},
     .catch(() => null);
 }
 
-export function registerHumanTakeoverRoutes(app, {auth, query, asyncRoute}) {
+export function registerHumanTakeoverRoutes(app, {auth, query, asyncRoute, onRelease = null}) {
   const uuid = s => typeof s === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
   app.post('/api/conversations/:id/takeover', auth, asyncRoute(async (req, res) => {
@@ -176,10 +184,18 @@ export function registerHumanTakeoverRoutes(app, {auth, query, asyncRoute}) {
   }));
   app.post('/api/conversations/:id/release-ai', auth, asyncRoute(async (req, res) => {
     if (!uuid(req.params.id)) return res.sendStatus(400);
-    const result = await releaseToAi(
-      {companyId: req.user.company_id, conversationId: req.params.id, user: req.user},
-      query);
+    // Manual reactivation goes through the global rule (attend the
+    // pending message, may transfer >=65% to an active area, visible
+    // notice); releaseToAi remains the plain unpause fallback.
+    const result = onRelease
+      ? await onRelease(req)
+      : await releaseToAi(
+          {companyId: req.user.company_id, conversationId: req.params.id, user: req.user},
+          query);
     if (!result) return res.sendStatus(404);
+    if (result.reactivated === false && result.reason === 'closed') {
+      return res.status(409).json({ok: false, error: 'La conversación está cerrada', ...result});
+    }
     res.json({ok: true, ...result});
   }));
 }
