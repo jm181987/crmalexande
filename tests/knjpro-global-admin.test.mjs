@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgres://u:p@127.0.0.1:1/db';
 process.env.KNJPRO_ENABLED = 'true';
+process.env.PUBLIC_APP_URL = 'https://crm.example.com';
 const {fetchKnjproOptions} = await import('../server/knjpro.js');
 const {registerKnjproAdmin} = await import('../server/knjpro-admin.js');
 
@@ -167,10 +168,10 @@ test('global admin in support configures Barão end to end, audited, Zarko untou
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   assert.equal(r.body.knj_company_name, 'Barão Free Shop');
   assert.equal(r.body.audited, true);
-  // Configuring a new company imports its existing chats right away, so
-  // Conversaciones is not empty; webhook still pending until registered.
+  // Configuring a new company imports chats and registers webhook automatically.
   assert.deepEqual(r.body.history_sync, {conversations: 5, messages: 40, stored: 40});
-  assert.equal(r.body.webhook_pending, true);
+  assert.equal(r.body.webhook_auto.status, 'registered');
+  assert.equal(r.body.webhook_pending, false);
   // Registers the webhook and checks status/settings on Barão instance 4.
   r = await h.call('put /api/knjpro/webhook', globalAdminOnBarao,
     {confirm: true, url: 'https://crm.example.com/api/webhooks/knjpro',
@@ -179,7 +180,7 @@ test('global admin in support configures Barão end to end, audited, Zarko untou
   assert.equal(r.body.actor.mode, 'global_admin_support');
   await h.call('get /api/knjpro/status', globalAdminOnBarao);
   await h.call('get /api/knjpro/settings', globalAdminOnBarao);
-  assert.deepEqual(h.calls, [['syncHistory', 'crm-barao', '4'], ['setWebhook', '4'], ['instance', '4'], ['settings', '4']]);
+  assert.deepEqual(h.calls, [['syncHistory', 'crm-barao', '4'], ['getWebhook', '4'], ['setWebhook', '4'], ['setWebhook', '4'], ['instance', '4'], ['settings', '4']]);
   // Audit: clear actor + mode + home company, only for Barão, no token.
   const baraoAudit = h.audit.filter(a => a.company_id === 'crm-barao');
   assert.ok(baraoAudit.length >= 3);
@@ -190,7 +191,7 @@ test('global admin in support configures Barão end to end, audited, Zarko untou
     assert.ok(!JSON.stringify(a).includes(GLOBAL));
   }
   assert.deepEqual(baraoAudit.map(a => a.action),
-    ['config_save', 'config_save', 'webhook_register']);
+    ['config_save', 'config_save', 'webhook_register_auto', 'webhook_register']);
   assert.equal(h.settings.get('crm-barao').configured_actor_mode, 'global_admin_support');
   // Panel audit line data: who + mode visible on Barão config.
   r = await h.call('get /api/knjpro/config', globalAdminOnBarao);

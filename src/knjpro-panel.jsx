@@ -13,14 +13,14 @@ const STRINGS = {
     tokenSaved: 'Token guardado', tokenMissing: 'Sin token',
     companyId: 'ID empresa KNJ', botId: 'ID bot', instanceId: 'ID instancia',
     token: 'Token (solo para guardar/reemplazar)', enable: 'Habilitar KNJ para esta empresa',
-    save: 'Guardar configuración KNJ', saved: 'Configuración KNJ guardada.', historyImported: (c, m) => ' Historial importado: ' + c + ' conversaciones, ' + m + ' mensajes nuevos; ya se ven en Conversaciones.', historySyncFailed: ' No se pudo importar el historial automáticamente: usá «Sincronizar historial KNJ».', webhookPending: ' Falta registrar el webhook abajo para que lleguen los mensajes nuevos en vivo.',
+    save: 'Guardar configuración KNJ', saved: 'Configuración KNJ guardada.', historyImported: (c, m) => ' Historial importado: ' + c + ' conversaciones, ' + m + ' mensajes nuevos; ya se ven en Conversaciones.', historySyncFailed: ' No se pudo importar el historial automáticamente: usá «Sincronizar historial KNJ».', webhookPending: ' El webhook no quedó registrado automáticamente: usá «Reintentar registro del webhook» abajo.', webhookAuto: ' Webhook registrado automáticamente: los mensajes nuevos llegan en vivo.', webhookAutoFailed: m => ' No se pudo registrar el webhook automáticamente' + (m ? ' (' + m + ')' : '') + ': la configuración quedó guardada, reintentá abajo.',
     confirmSave: '¿Guardar la configuración KNJ de esta empresa?',
     messaging: 'Mensajería', messagingReady: 'Lista para enviar (configuración completa)',
     messagingOff: 'No lista: falta habilitar, instancia o token',
     webhookReady: 'Webhook listo para recibir', webhookOff: 'Webhook sin secreto guardado',
     webhookUrl: 'URL del webhook (la que KNJ debe llamar)',
     webhookSecret: 'Secreto del webhook (solo para guardar/reemplazar, mín. 16 caracteres)',
-    registerWebhook: 'Registrar webhook en KNJ', deleteWebhook: 'Quitar webhook',
+    registerWebhook: 'Reintentar registro del webhook', deleteWebhook: 'Quitar webhook',
     checkWebhook: 'Consultar webhook en KNJ',
     webhookSaved: 'Webhook registrado en KNJ y secreto guardado.',
     webhookDeleted: 'Webhook eliminado.',
@@ -72,14 +72,14 @@ const STRINGS = {
     tokenSaved: 'Token salvo', tokenMissing: 'Sem token',
     companyId: 'ID empresa KNJ', botId: 'ID bot', instanceId: 'ID instância',
     token: 'Token (só para salvar/substituir)', enable: 'Habilitar KNJ para esta empresa',
-    save: 'Salvar configuração KNJ', saved: 'Configuração KNJ salva.', historyImported: (c, m) => ' Histórico importado: ' + c + ' conversas, ' + m + ' mensagens novas; já aparecem em Conversas.', historySyncFailed: ' Não foi possível importar o histórico automaticamente: use «Sincronizar histórico KNJ».', webhookPending: ' Falta registrar o webhook abaixo para as mensagens novas chegarem ao vivo.',
+    save: 'Salvar configuração KNJ', saved: 'Configuração KNJ salva.', historyImported: (c, m) => ' Histórico importado: ' + c + ' conversas, ' + m + ' mensagens novas; já aparecem em Conversas.', historySyncFailed: ' Não foi possível importar o histórico automaticamente: use «Sincronizar histórico KNJ».', webhookPending: ' O webhook não foi registrado automaticamente: use «Tentar registrar o webhook de novo» abaixo.', webhookAuto: ' Webhook registrado automaticamente: as mensagens novas chegam ao vivo.', webhookAutoFailed: m => ' Não foi possível registrar o webhook automaticamente' + (m ? ' (' + m + ')' : '') + ': a configuração ficou salva, tente de novo abaixo.',
     confirmSave: 'Salvar a configuração KNJ desta empresa?',
     messaging: 'Mensageria', messagingReady: 'Pronta para enviar (configuração completa)',
     messagingOff: 'Não pronta: falta habilitar, instância ou token',
     webhookReady: 'Webhook pronto para receber', webhookOff: 'Webhook sem segredo salvo',
     webhookUrl: 'URL do webhook (a que o KNJ deve chamar)',
     webhookSecret: 'Segredo do webhook (só para salvar/substituir, mín. 16 caracteres)',
-    registerWebhook: 'Registrar webhook no KNJ', deleteWebhook: 'Remover webhook',
+    registerWebhook: 'Tentar registrar o webhook de novo', deleteWebhook: 'Remover webhook',
     checkWebhook: 'Consultar webhook no KNJ',
     webhookSaved: 'Webhook registrado no KNJ e segredo salvo.',
     webhookDeleted: 'Webhook removido.',
@@ -131,14 +131,14 @@ const STRINGS = {
     tokenSaved: 'Token saved', tokenMissing: 'No token',
     companyId: 'KNJ company ID', botId: 'Bot ID', instanceId: 'Instance ID',
     token: 'Token (only to save/replace)', enable: 'Enable KNJ for this company',
-    save: 'Save KNJ config', saved: 'KNJ config saved.', historyImported: (c, m) => ' History imported: ' + c + ' conversations, ' + m + ' new messages; they now show in Conversations.', historySyncFailed: ' History could not be imported automatically: use “Sync KNJ history”.', webhookPending: ' Register the webhook below so new messages arrive live.',
+    save: 'Save KNJ config', saved: 'KNJ config saved.', historyImported: (c, m) => ' History imported: ' + c + ' conversations, ' + m + ' new messages; they now show in Conversations.', historySyncFailed: ' History could not be imported automatically: use “Sync KNJ history”.', webhookPending: ' The webhook was not registered automatically: use “Retry webhook registration” below.', webhookAuto: ' Webhook registered automatically: new messages arrive live.', webhookAutoFailed: m => ' The webhook could not be registered automatically' + (m ? ' (' + m + ')' : '') + ': the config was saved, retry below.',
     confirmSave: 'Save the KNJ config for this company?',
     messaging: 'Messaging', messagingReady: 'Ready to send (complete config)',
     messagingOff: 'Not ready: enable it and set instance and token',
     webhookReady: 'Webhook ready to receive', webhookOff: 'Webhook secret not saved',
     webhookUrl: 'Webhook URL (the one KNJ must call)',
     webhookSecret: 'Webhook secret (only to save/replace, min. 16 characters)',
-    registerWebhook: 'Register webhook in KNJ', deleteWebhook: 'Remove webhook',
+    registerWebhook: 'Retry webhook registration', deleteWebhook: 'Remove webhook',
     checkWebhook: 'Check webhook in KNJ',
     webhookSaved: 'Webhook registered in KNJ and secret saved.',
     webhookDeleted: 'Webhook removed.',
@@ -239,14 +239,15 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
     }
     setBusy(true);
     try {
-      const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...payload, confirm: true})});
+      const r = await fetch('/api/knjpro/config', {method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...payload, confirm: true, webhook_url: webhookForm.url || (window.location.origin + '/api/webhooks/knjpro')})});
       if (!r.ok) throw Error(await responseError(r));
+      const result = await r.json().catch(() => null);
       setForm(f => ({...f, ...payload, api_token: ''}));
       setNotice(t.saved +
         (result?.history_sync && !result.history_sync.error
           ? t.historyImported(result.history_sync.conversations || 0, result.history_sync.stored || 0)
           : result?.history_sync?.error ? t.historySyncFailed : '') +
-        (result?.webhook_pending ? t.webhookPending : ''));
+        (['registered','already_registered'].includes(result?.webhook_auto?.status) ? t.webhookAuto : result?.webhook_auto ? t.webhookAutoFailed(result.webhook_auto.message) : result?.webhook_pending ? t.webhookPending : ''));
       await refreshConfig();
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
@@ -300,7 +301,8 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
     if (!window.confirm(t.confirmWebhook)) return;
     setBusy(true);
     try {
-      const result = await webhookCall('PUT', {url: webhookForm.url, secret: webhookForm.secret, events: ['message.received', 'message.sent', 'message.status'], enabled: true, confirm: true});
+      const secret = webhookForm.secret.length >= 16 ? webhookForm.secret : [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, '0')).join('');
+      const result = await webhookCall('PUT', {url: webhookForm.url, secret, events: ['message.received', 'message.sent', 'message.status'], enabled: true, confirm: true});
       setWebhookForm(f => ({...f, secret: ''}));
       setNotice(t.webhookSaved + (result.message_sent_supported === false ? ' (message.sent aún no soportado por KNJ: las respuestas del bot llegan por sincronización de historial)' : ''));
       await refreshConfig();
@@ -466,7 +468,7 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
       <label>{t.webhookUrl}<input value={webhookForm.url} onChange={e => setWebhookForm({...webhookForm, url: e.target.value})} inputMode="url"/></label>
       <label>{t.webhookSecret}<input type="password" autoComplete="new-password" value={webhookForm.secret} onChange={e => setWebhookForm({...webhookForm, secret: e.target.value})}/></label>
       <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-        <button type="button" disabled={busy || !cfg.messaging || webhookForm.secret.length < 16} onClick={registerWebhook}>{t.registerWebhook}</button>
+        <button type="button" disabled={busy || !cfg.messaging} onClick={registerWebhook}>{t.registerWebhook}</button>
         <button type="button" disabled={busy || !cfg.messaging} onClick={checkWebhook}>{t.checkWebhook}</button>
         <button type="button" disabled={busy || !cfg.webhook_configured} onClick={deleteWebhook}>{t.deleteWebhook}</button>
       </div>

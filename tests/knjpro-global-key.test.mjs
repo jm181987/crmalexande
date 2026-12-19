@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgres://u:p@127.0.0.1:1/db';
 process.env.KNJPRO_ENABLED = 'true';
+process.env.PUBLIC_APP_URL = 'https://crm.example.com';
 const {fetchKnjproOptions, detectKnjproKeyScope, validateKnjproSelection} =
   await import('../server/knjpro.js');
 const {registerKnjproAdmin} = await import('../server/knjpro-admin.js');
@@ -187,7 +188,8 @@ test('global key lists Zarko+Barão, choosing Barão/bot 4 saves and operates it
   const client = fakeKnj(h.calls)({token: cfg.token});
   await sendKnjproMessage('crm-a', {to: '59894920949', type: 'text', text: 'Hola'},
     {cfg, client});
-  assert.deepEqual(h.calls, [['instance', '4'], ['settings', '4'],
+  assert.deepEqual(h.calls, [['getWebhook', '4'], ['setWebhook', '4'],
+    ['instance', '4'], ['settings', '4'],
     ['updateSettings', '4', {ai_enabled: false}], ['setWebhook', '4'],
     ['sendMessage', '4', '59894920949']]);
 });
@@ -213,7 +215,7 @@ test('isolation: another CRM company cannot take Barão, operates only its own',
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   await h.call('get /api/knjpro/status', ownerB);
   await h.call('get /api/knjpro/status', ownerA);
-  assert.deepEqual(h.calls, [['instance', '3'], ['instance', '4']]);
+  assert.deepEqual(h.calls, [['getWebhook', '4'], ['setWebhook', '4'], ['getWebhook', '3'], ['setWebhook', '3'], ['instance', '3'], ['instance', '4']]);
   // Mismatched company/bot (Zarko company + Barão bot) is rejected, A unchanged.
   r = await h.call('put /api/knjpro/config', ownerA,
     {confirm: true, knj_company_id: '2', bot_id: '4', instance_id: '4', enabled: true});
@@ -263,7 +265,7 @@ test('limited key keeps working: only its company, scope=company', async () => {
   assert.equal(r.statusCode, 200, JSON.stringify(r.body));
   assert.equal(r.body.key_scope, 'company');
   await h.call('get /api/knjpro/status', ownerB);
-  assert.deepEqual(h.calls, [['instance', '3']]);
+  assert.deepEqual(h.calls, [['getWebhook', '3'], ['setWebhook', '3'], ['instance', '3']]);
   // Limited key cannot pick Barão even by hand-typing IDs.
   r = await h.call('put /api/knjpro/config', ownerB,
     {confirm: true, knj_company_id: '5', bot_id: '4', instance_id: '4', enabled: true});

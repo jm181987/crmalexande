@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
 import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection} from './knjpro.js';
 import {invalidateConversationList} from './conversation-queries.js';
@@ -100,6 +100,63 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     if (!cfg || !cfg.enabled) { res.status(404).json({error: 'KNJ no está habilitado para esta empresa', code: 'knjpro_company_disabled'}); return null; }
     if (!cfg.token || !NUM.test(cfg.instance_id || '')) { res.status(503).json({error: 'KNJ sin configurar: falta instancia o token', code: 'knjpro_not_configured'}); return null; }
     return {...cfg, client: createClient({token: cfg.token})};
+  }
+  const WEBHOOK_EVENTS = ['message.received', 'message.sent', 'message.status'];
+  function webhookOrigin(req) {
+    const candidates = [deps.webhookOrigin, process.env.PUBLIC_APP_URL,
+      process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : null,
+      req.headers?.origin,
+      req.headers?.host ? 'https://' + req.headers.host : null];
+    for (const c of candidates) {
+      try { const u = new URL(String(c || ''));
+        if (u.protocol === 'https:' && !u.username && !u.password) return u.origin;
+      } catch {}
+    }
+    return null;
+  }
+  async function setWebhookWithFallback(client, instanceId, webhook) {
+    let events = webhook.events;
+    try { return {remote: await client.setWebhook(instanceId, webhook), events}; }
+    catch (e) {
+      if (![400, 422].includes(e?.status) || !events.includes('message.sent')) throw e;
+      events = events.filter(ev => ev !== 'message.sent');
+      return {remote: await client.setWebhook(instanceId, {...webhook, events}), events};
+    }
+  }
+  // Automatic webhook: saving an enabled KNJ config registers it, no manual
+  // step. Idempotent: an already-correct remote webhook is left alone, a
+  // different remote webhook that this CRM company did not save is never
+  // overwritten (it may belong to another company/system).
+  async function ensureWebhook(req, {token, instanceId, savedUrl, savedSecretEncrypted, providedSecret}) {
+    const origin = webhookOrigin(req);
+    const url = savedUrl || (origin ? origin + '/api/webhooks/knjpro' : null);
+    if (!url) return {status: 'error', error: 'webhook_origin_missing',
+      message: 'No se pudo determinar la URL pública del CRM (PUBLIC_APP_URL) para registrar el webhook automáticamente.'};
+    const localSecret = providedSecret ||
+      (savedSecretEncrypted ? decrypt(savedSecretEncrypted) : null);
+    const client = createClient({token});
+    let remote = null;
+    try { remote = (await client.getWebhook(instanceId))?.data || null; }
+    catch (e) { if (e?.status !== 404) throw e; }
+    const remoteEvents = Array.isArray(remote?.events) ? remote.events : [];
+    const remoteOk = remote && remote.url === url && remote.enabled !== false &&
+      WEBHOOK_EVENTS.every(ev => remoteEvents.includes(ev));
+    if (remoteOk && localSecret) {
+      await queryFn('UPDATE public.crm_knjpro_settings SET webhook_url=$2,webhook_secret_encrypted=$3,updated_at=now() WHERE company_id=$1',
+        [req.user.company_id, url, encrypt(localSecret)]);
+      return {status: 'already_registered', url, events: remoteEvents};
+    }
+    if (remote && remote.url && remote.url !== url && remote.url !== savedUrl) {
+      return {status: 'conflict', url, remote_url: remote.url, error: 'webhook_conflict',
+        message: 'La instancia ya tiene un webhook distinto registrado; no se pisó. Revisalo antes de reemplazarlo.'};
+    }
+    const secret = localSecret || randomBytes(32).toString('hex');
+    const {events} = await setWebhookWithFallback(client, instanceId,
+      {url, secret, events: WEBHOOK_EVENTS, enabled: true});
+    await queryFn('UPDATE public.crm_knjpro_settings SET webhook_url=$2,webhook_secret_encrypted=$3,updated_at=now() WHERE company_id=$1',
+      [req.user.company_id, url, encrypt(secret)]);
+    return {status: 'registered', url, events,
+      message_sent_supported: events.includes('message.sent')};
   }
   // Last config change for this CRM company, owner-visible in the panel.
   // Degrades to the settings-row metadata, then to null, until
@@ -335,9 +392,26 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
         historySync = {error: e?.code || 'sync_failed', message: e?.message || 'History sync failed'};
       }
     }
-    res.json({saved: true, history_sync: historySync,
-      webhook_pending: !(webhookUrl && webhookSecret), server_enabled: serverEnabled(), enabled: v.enabled,
-      configured: !!encrypted, webhook_configured: !!webhookSecret,
+    let webhookAuto = null;
+    if (v.enabled && effectiveToken && v.instance_id) {
+      try {
+        webhookAuto = await ensureWebhook(req, {token: effectiveToken,
+          instanceId: String(v.instance_id), savedUrl: webhookUrl,
+          savedSecretEncrypted: webhookSecret, providedSecret: v.webhook_secret || null});
+        if (['registered', 'already_registered'].includes(webhookAuto.status)) {
+          await recordAudit(req, {...audit, action: 'webhook_register_auto'}).catch(() => false);
+        }
+      } catch (e) {
+        webhookAuto = {status: 'error', error: e?.code || 'webhook_register_failed',
+          message: e?.message || 'No se pudo registrar el webhook automáticamente.'};
+      }
+    }
+    const webhookDone = webhookAuto
+      ? ['registered', 'already_registered'].includes(webhookAuto.status)
+      : !!(webhookUrl && webhookSecret);
+    res.json({saved: true, history_sync: historySync, webhook_auto: webhookAuto,
+      webhook_pending: !webhookDone, server_enabled: serverEnabled(), enabled: v.enabled,
+      configured: !!encrypted, webhook_configured: webhookDone || !!webhookSecret,
       knj_company_id: v.knj_company_id, bot_id: v.bot_id, instance_id: v.instance_id,
       knj_company_name: audit.knj_company_name, bot_name: audit.bot_name,
       key_scope: audit.key_scope, global_key: audit.key_scope === 'global',
@@ -420,17 +494,9 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
     const webhook = validateWebhookConfig(req.body);
     const c = await configured(req, res); if (!c) return;
-    let remote, eventsRegistered = webhook.events;
-    try {
-      remote = await c.client.setWebhook(c.instance_id, webhook);
-    } catch (e) {
-      // Older KNJ deployments reject the message.sent event; register what
-      // they support and say so, instead of leaving no webhook at all. Bot
-      // replies then arrive via history sync until KNJ is updated.
-      if (![400, 422].includes(e?.status) || !webhook.events.includes('message.sent')) throw e;
-      eventsRegistered = webhook.events.filter(ev => ev !== 'message.sent');
-      remote = await c.client.setWebhook(c.instance_id, {...webhook, events: eventsRegistered});
-    }
+    // Older KNJ deployments reject message.sent: register what they support.
+    const {remote, events: eventsRegistered} =
+      await setWebhookWithFallback(c.client, c.instance_id, webhook);
     await queryFn(
       'UPDATE public.crm_knjpro_settings SET webhook_url=$2,webhook_secret_encrypted=$3,updated_at=now() WHERE company_id=$1',
       [req.user.company_id, webhook.url, encrypt(webhook.secret)]).catch(e => {
