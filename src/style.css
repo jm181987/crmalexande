@@ -1563,3 +1563,57 @@ body,#root{width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .wa-camera-actions .wa-stock-trigger{margin:0;cursor:pointer}
 @media(max-width:650px){.wa-bubble-actions button{min-width:38px;min-height:38px}.wa-camera-video{max-height:260px}}
 .wa-deleted{font-style:italic;color:#7d8d85}
+
+/* Chat UI declutter: grouped actions (attach menu, message menu, header menu) */
+.app .wa-layout .wa-chat-head{position:relative}
+.app .wa-layout .wa-menu-wrap{position:relative;display:inline-flex;flex-shrink:0}
+.app .wa-layout .wa-kebab{display:grid;place-items:center;width:48px;height:48px;min-width:48px;padding:0;border:1px solid transparent;border-radius:50%;background:transparent;color:var(--wa-text);font-size:22px;line-height:1;cursor:pointer}
+.app .wa-layout .wa-kebab:hover{background:var(--wa-hover)}
+.app .wa-layout .wa-menu{position:absolute;z-index:60;display:grid;min-width:230px;max-width:min(300px,calc(100vw - 24px));padding:6px;background:var(--wa-surface);color:var(--wa-text);border:1px solid var(--wa-border);border-radius:14px;box-shadow:0 14px 38px rgba(10,25,47,.22)}
+.app .wa-layout .wa-menu-head{top:calc(100% + 6px);right:0}
+.app .wa-layout .wa-menu-attach{bottom:calc(100% + 8px);right:0}
+.app .wa-layout .wa-menu-item{display:flex;align-items:center;justify-content:flex-start;gap:11px;width:100%;min-height:48px;padding:9px 12px;border:0;border-radius:10px;background:transparent;color:var(--wa-text);font-size:13px;font-weight:650;text-align:left;cursor:pointer;box-sizing:border-box}
+.app .wa-layout .wa-menu-item:hover:not(:disabled),.app .wa-layout .wa-menu-item:focus-visible{background:var(--wa-hover)}
+.app .wa-layout .wa-menu-item:disabled{opacity:.45;cursor:not-allowed}
+.app .wa-layout .wa-menu-item>span{display:grid;gap:1px;min-width:0}
+.app .wa-layout .wa-menu-item small{font-size:11px;font-weight:500;color:var(--wa-muted)}
+.app .wa-layout .wa-menu-danger{color:#b42318}
+:root[data-theme="dark"] .app .wa-layout .wa-menu-danger{color:#fda4af}
+.app .wa-layout .wa-menu-file.is-disabled{opacity:.5;pointer-events:none}
+.app .wa-layout .wa-ai-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 14px;background:var(--wa-surface);border-bottom:1px solid var(--wa-border)}
+.app .wa-layout .wa-ai-status{flex:1 1 180px;min-width:0;font-size:12px;color:var(--wa-muted)}
+.app .wa-layout .wa-ai-bar .wa-stock-trigger{margin:0;min-height:44px;padding:8px 12px;border-radius:22px}
+.app .wa-layout .wa-compose-tools{flex-wrap:nowrap}
+.app .wa-layout .wa-compose-mode button{min-height:44px}
+.app .wa-layout .wa-compose-actions{position:relative;flex-shrink:0}
+.app .wa-layout .wa-attach-btn{display:inline-flex;align-items:center;gap:7px;min-height:48px;padding:9px 14px;border:1px solid var(--wa-border);border-radius:24px;background:var(--wa-raised);color:var(--wa-text);font-size:13px;font-weight:750;cursor:pointer;white-space:nowrap}
+.app .wa-layout .wa-attach-btn:hover:not(:disabled),.app .wa-layout .wa-attach-btn.active{background:var(--wa-hover)}
+.app .wa-layout .wa-attach-btn:disabled{opacity:.55;cursor:wait}
+.app .wa-layout .wa-attach-plus{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:#16865b;color:#fff;font-size:18px;line-height:1}
+.app .wa-layout .wa-compose-row .wa-send{min-height:48px}
+.app .wa-layout .wa-voice-mic{width:48px;height:48px;min-width:48px}
+.app .wa-layout .wa-bubble-actions{display:inline-flex;margin-left:4px;vertical-align:middle}
+.app .wa-layout .wa-kebab-msg{width:44px;height:44px;min-width:44px;font-size:20px;color:var(--wa-muted)}
+.app .wa-layout .wa-msg-menu{display:grid;gap:2px;margin-top:7px;padding:6px;background:var(--wa-surface);border:1px solid var(--wa-border);border-radius:13px;box-shadow:0 8px 24px rgba(10,25,47,.16)}
+.app .wa-layout .wa-msg-menu .wa-emoji-picker{margin:0;padding:2px 2px 7px;background:transparent;border:0;border-bottom:1px solid var(--wa-border);border-radius:0;flex-wrap:nowrap;overflow-x:auto}
+.app .wa-layout .wa-msg-menu .wa-emoji-picker button{min-width:44px;min-height:44px;flex-shrink:0}
+@media(max-width:650px){
+ .app .wa-layout .wa-compose-tools{flex-wrap:nowrap;gap:7px}
+ .app .wa-layout .wa-compose-mode{width:auto;flex:1 1 auto;display:grid;grid-template-columns:1fr 1fr}
+ .app .wa-layout .wa-compose-actions{width:auto}
+ .app .wa-layout .wa-attach-btn{padding:9px 11px}
+ .app .wa-layout .wa-menu-attach{right:0;min-width:min(250px,calc(100vw - 20px))}
+ .app .wa-layout .wa-ai-bar{padding:7px 10px}
+ .app .wa-layout .wa-ai-status{flex:1 1 100%}
+ .app .wa-layout .wa-ai-bar .wa-stock-trigger{flex:1 1 0}
+ .app .wa-layout .wa-compose-mode{min-width:0}
+ .app .wa-layout .wa-compose-mode button{min-width:0;padding:8px 6px;font-size:12px;overflow:hidden;text-overflow:ellipsis}
+ .app .wa-layout .wa-attach-btn{padding:9px 10px;font-size:12px}
+ .app .wa-layout .wa-owner select{max-width:104px;min-height:44px}
+ .app .wa-layout .wa-back{min-width:44px;min-height:48px}
+}
+@media(max-width:370px){
+ .app .wa-layout .wa-compose-tools{flex-direction:row}
+ .app .wa-layout .wa-attach-btn>span:nth-child(2){display:none}
+ .app .wa-layout .wa-attach-btn{padding:9px 10px}
+}
