@@ -1,6 +1,6 @@
 import {createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
-import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection} from './knjpro.js';
+import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, KNJ_WEBHOOK_EVENTS, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection} from './knjpro.js';
 import {invalidateConversationList} from './conversation-queries.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
@@ -105,7 +105,7 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     if (!cfg.token || !NUM.test(cfg.instance_id || '')) { res.status(503).json({error: 'KNJ sin configurar: falta instancia o token', code: 'knjpro_not_configured'}); return null; }
     return {...cfg, client: createClient({token: cfg.token})};
   }
-  const WEBHOOK_EVENTS = ['message.received', 'message.sent', 'message.status'];
+  const WEBHOOK_EVENTS = KNJ_WEBHOOK_EVENTS; // six events: parity reaction/edited/deleted are opt-in in KNJ
   function webhookOrigin(req) {
     const candidates = [deps.webhookOrigin, process.env.PUBLIC_APP_URL,
       process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : null,
@@ -122,7 +122,15 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     let events = webhook.events;
     try { return {remote: await client.setWebhook(instanceId, webhook), events}; }
     catch (e) {
-      if (![400, 422].includes(e?.status) || !events.includes('message.sent')) throw e;
+      if (![400, 422].includes(e?.status)) throw e;
+      // Older KNJ without parity events (or without message.sent): degrade
+      // the subscription instead of failing registration entirely.
+      const parity = ['message.reaction', 'message.edited', 'message.deleted'];
+      if (events.some(ev => parity.includes(ev))) {
+        events = events.filter(ev => !parity.includes(ev));
+        return setWebhookWithFallback(client, instanceId, {...webhook, events});
+      }
+      if (!events.includes('message.sent')) throw e;
       events = events.filter(ev => ev !== 'message.sent');
       return {remote: await client.setWebhook(instanceId, {...webhook, events}), events};
     }

@@ -283,7 +283,10 @@ export function registerEvolutionInstances(app,auth){
  if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});const routing=await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:direction==='inbound'?String(body):'',botText:direction==='outbound'?String(body):''},query);if(direction==='outbound')await derivationNoticeEvolution(inst,conv.rows[0].id,phone,String(body),routing)}
  }res.sendStatus(200);
  }));
- const mediaTypes={'application/pdf':'document','image/jpeg':'image','image/png':'image','image/webp':'image','audio/mpeg':'audio','audio/ogg':'audio','audio/mp4':'audio','audio/webm':'audio','video/mp4':'video'};
+ // Shared chunked-upload mime allowlist. Expanded document/video/audio
+ // kinds are KNJ-only at finish time: Evolution finish rejects them with a
+ // clear error below, its current send path is otherwise untouched.
+ const mediaTypes={'application/pdf':'document','image/jpeg':'image','image/png':'image','image/webp':'image','image/gif':'image','audio/mpeg':'audio','audio/ogg':'audio','audio/mp4':'audio','audio/webm':'audio','audio/wav':'audio','video/mp4':'video','video/webm':'video','video/quicktime':'video','application/msword':'document','application/vnd.openxmlformats-officedocument.wordprocessingml.document':'document','application/vnd.ms-excel':'document','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'document','application/vnd.ms-powerpoint':'document','application/vnd.openxmlformats-officedocument.presentationml.presentation':'document','text/plain':'document','text/csv':'document','application/zip':'document'};
  const mediaUuid=x=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
  app.get('/api/public/chat-media/:id',safe(async(req,res)=>{
   if(!mediaUuid(req.params.id))return res.sendStatus(404);
@@ -312,6 +315,7 @@ export function registerEvolutionInstances(app,auth){
   if(!mediaUuid(req.params.mediaId))return res.sendStatus(404);
   const {data,offset}=req.body||{};if(typeof data!=='string'||data.length>800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(data)||!Number.isSafeInteger(offset)||offset<0)return res.status(400).json({error:'Bloque inválido'});
   const bytes=Buffer.from(data,'base64');if(!bytes.length||bytes.length>512*1024)return res.status(400).json({error:'Bloque demasiado grande'});
+  if(offset+bytes.length>32*1024*1024)return res.status(413).json({error:'El archivo supera el máximo de 32 MB'});
   const x=await query("UPDATE crm_chat_media SET content=content || $1::bytea,size_bytes=size_bytes+$2 WHERE id=$3 AND company_id=$4 AND conversation_id=$5 AND uploaded_by=$6 AND status='uploading' AND size_bytes=$7 RETURNING size_bytes",[bytes,bytes.length,req.params.mediaId,req.user.company_id,req.params.id,req.user.id,offset]);
   if(!x.rowCount)return res.status(409).json({error:'Carga interrumpida o bloque fuera de orden'});res.json({size_bytes:Number(x.rows[0].size_bytes)});
  }));
@@ -320,7 +324,7 @@ export function registerEvolutionInstances(app,auth){
   const x=await query("SELECT id,mime,filename,content FROM crm_chat_media WHERE id=$1 AND company_id=$2 AND conversation_id=$3 AND uploaded_by=$4 AND status='uploading'",[req.params.mediaId,req.user.company_id,req.params.id,req.user.id]);if(!x.rowCount)return res.sendStatus(404);
   const m=x.rows[0],bytes=m.content;
   const signatures={'application/pdf':bytes.subarray(0,5).toString()==='%PDF-','image/jpeg':bytes[0]===255&&bytes[1]===216,'image/png':bytes.subarray(0,4).equals(Buffer.from([137,80,78,71])),'image/webp':bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP','audio/mpeg':bytes.subarray(0,3).toString()==='ID3'||bytes[0]===255&&[0xfb,0xf3,0xf2].includes(bytes[1]),'audio/ogg':bytes.subarray(0,4).toString()==='OggS','audio/mp4':bytes.toString('ascii',4,8)==='ftyp','audio/webm':bytes.subarray(0,4).equals(Buffer.from([26,69,223,163])),'video/mp4':bytes.toString('ascii',4,8)==='ftyp'};
-  if(!bytes.length||!signatures[m.mime])return res.status(400).json({error:'Archivo vacío o inválido'});
+  if(!bytes.length||!signatures[m.mime])return res.status(400).json({error:'Archivo vacío, inválido o formato no admitido por Evolution (ese formato solo va por KNJ BOT CLOUD)'});
   const convArgs=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
   const c=await query('SELECT external_id FROM conversations WHERE id=$1 AND company_id=$2'+(req.user.role==='agent'?' AND assignee_id=$3':''),convArgs);
   if(!c.rowCount)return res.sendStatus(404);

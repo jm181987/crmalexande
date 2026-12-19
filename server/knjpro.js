@@ -81,6 +81,13 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     if (!response.ok) {
       const error = new Error('KNJ request failed: HTTP ' + response.status);
       error.status = response.status;
+      // Stable KNJ error code (edit_expired, quote_unavailable, ...) so the
+      // CRM can show a clear message instead of a bare HTTP status.
+      try {
+        const payload = await response.clone().json();
+        const code = payload?.error?.code || payload?.code;
+        if (typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code)) error.knjCode = code;
+      } catch {}
       if (response.status === 429) {
         error.code = 'knjpro_rate_limited';
         error.retryAfter = parseKnjproRetryAfter(response.headers.get('retry-after'));
@@ -133,6 +140,9 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     createBot: body => request('/bots', {method: 'POST', body}),
     updateSettings: (botId, body) => request('/bots/' + id(botId) + '/settings', {method: 'PATCH', body}),
     sendMessage: (instanceId, message) => request('/instances/' + id(instanceId) + '/messages', {method: 'POST', body: validateMessage(message)}),
+    messageAction: (instanceId, messageId, action) => request(
+      '/instances/' + id(instanceId) + '/messages/' + messageIdSegment(messageId) + '/actions',
+      {method: 'POST', body: validateMessageAction(action)}),
     getMessage: (instanceId, messageId) => request('/instances/' + id(instanceId) + '/messages/' + messageIdSegment(messageId)),
     listConversations: (instanceId, options) => list('/instances/' + id(instanceId) + '/conversations', options),
     listConversationMessages: (instanceId, phone, options) => list('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/messages', options),
@@ -270,12 +280,49 @@ const phoneSegment = value => {
   if (!/^\d{8,15}$/.test(s)) throw new TypeError('Invalid phone number');
   return s;
 };
+const KNJ_MESSAGE_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 export function validateMessage(message) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) throw new TypeError('Invalid message');
   const type = message.type ?? 'text';
-  if (!['text', 'image', 'document', 'audio', 'video'].includes(type)) throw new TypeError('Invalid message type');
-  const out = {to: phoneSegment(message.to), type};
-  if (type === 'text') {
+  if (!['text', 'image', 'document', 'audio', 'video', 'sticker', 'ptt',
+        'location', 'contact', 'reaction'].includes(type)) throw new TypeError('Invalid message type');
+  // KNJ contract (knj-bot-cloud PR #52): a voice note is type:'audio' with
+  // ptt:true, never type:'ptt'. Accept the CRM-internal 'ptt' kind here and
+  // always emit the real KNJ shape.
+  const out = {to: phoneSegment(message.to), type: type === 'ptt' ? 'audio' : type};
+  if (type === 'ptt' || message.ptt === true || message.voice === true) {
+    if (out.type !== 'audio') throw new TypeError('Invalid ptt');
+    out.ptt = true;
+  }
+  if (message.quoted_message_id !== undefined && message.quoted_message_id !== null && message.quoted_message_id !== '') {
+    if (typeof message.quoted_message_id !== 'string' || !KNJ_MESSAGE_ID.test(message.quoted_message_id)) throw new TypeError('Invalid quoted_message_id');
+    out.quoted_message_id = message.quoted_message_id;
+  }
+  if (type === 'reaction') {
+    // Empty reaction removes a previous reaction (WhatsApp semantics).
+    if (typeof message.reaction !== 'string' || message.reaction.length > 32) throw new TypeError('Invalid reaction');
+    if (typeof message.target_message_id !== 'string' || !KNJ_MESSAGE_ID.test(message.target_message_id)) throw new TypeError('Invalid target_message_id');
+    out.reaction = message.reaction;
+    out.target_message_id = message.target_message_id;
+  } else if (type === 'location') {
+    const loc = message.location && typeof message.location === 'object' ? message.location : message;
+    const latitude = Number(loc.latitude ?? loc.lat), longitude = Number(loc.longitude ?? loc.lng ?? loc.lon);
+    if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+        !Number.isFinite(longitude) || longitude < -180 || longitude > 180) throw new TypeError('Invalid location');
+    out.location = {latitude, longitude};
+    for (const field of ['name', 'address']) {
+      if (loc[field] !== undefined && loc[field] !== null && loc[field] !== '') {
+        if (typeof loc[field] !== 'string' || loc[field].length > 200) throw new TypeError('Invalid location ' + field);
+        out.location[field] = loc[field].trim();
+      }
+    }
+  } else if (type === 'contact') {
+    const card = message.contact && typeof message.contact === 'object' ? message.contact : message;
+    const name = typeof card.name === 'string' ? card.name.trim() : '';
+    const phone = normalizeKnjproPhone(card.phone ?? card.number ?? card.waid);
+    if (!name || name.length > 200 || !phone) throw new TypeError('Invalid contact');
+    out.contact = {name, phone};
+  } else if (type === 'text') {
     if (typeof message.text !== 'string' || !message.text.trim() || message.text.length > 4096) throw new TypeError('Invalid message text');
     out.text = message.text.trim();
   } else {
@@ -293,19 +340,48 @@ export function validateMessage(message) {
   for (const [field, max] of [['caption', 1024], ['filename', 200], ['mimetype', 100]]) {
     if (message[field] !== undefined && message[field] !== null && message[field] !== '') {
       if (typeof message[field] !== 'string' || message[field].length > max) throw new TypeError('Invalid ' + field);
+      // KNJ: caption only on image/video/document, filename only on
+      // document. Strip instead of letting KNJ reject the whole send.
+      if (field === 'caption' && !['image', 'video', 'document'].includes(out.type)) continue;
+      if (field === 'filename' && out.type !== 'document') continue;
       out[field] = message[field];
     }
   }
   return out;
 }
+export function validateMessageAction(action) {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) throw new TypeError('Invalid action');
+  const kind = action.action;
+  if (!['edit', 'delete', 'forward', 'read', 'typing'].includes(kind)) throw new TypeError('Invalid action');
+  const out = {action: kind};
+  if (kind === 'edit') {
+    if (typeof action.text !== 'string' || !action.text.trim() || action.text.length > 4096) throw new TypeError('Invalid edit text');
+    out.text = action.text.trim();
+  }
+  if (kind === 'forward') {
+    out.to = phoneSegment(action.to);
+    if (action.pause_ai !== undefined) {
+      if (typeof action.pause_ai !== 'boolean') throw new TypeError('Invalid pause_ai');
+      if (action.pause_ai) out.pause_ai = true;
+    }
+  }
+  if (kind === 'typing') {
+    const state = action.state ?? 'composing';
+    if (!['composing', 'recording', 'paused'].includes(state)) throw new TypeError('Invalid typing state');
+    out.state = state;
+  }
+  return out;
+}
+export const KNJ_WEBHOOK_EVENTS = ['message.received', 'message.sent', 'message.status',
+  'message.reaction', 'message.edited', 'message.deleted'];
 export function validateWebhookConfig(webhook) {
   if (!webhook || typeof webhook !== 'object' || Array.isArray(webhook)) throw new TypeError('Invalid webhook config');
   let url;
   try { url = new URL(webhook.url); } catch { throw new TypeError('Invalid webhook URL'); }
   if (url.protocol !== 'https:' || url.username || url.password) throw new TypeError('Webhook URL must be HTTPS without credentials');
   if (typeof webhook.secret !== 'string' || webhook.secret.length < 16 || webhook.secret.length > 256) throw new TypeError('Invalid webhook secret');
-  const events = webhook.events ?? ['message.received', 'message.sent', 'message.status'];
-  if (!Array.isArray(events) || !events.length || events.some(e => !['message.received', 'message.sent', 'message.status'].includes(e))) throw new TypeError('Invalid webhook events');
+  const events = webhook.events ?? KNJ_WEBHOOK_EVENTS;
+  if (!Array.isArray(events) || !events.length || events.some(e => !KNJ_WEBHOOK_EVENTS.includes(e))) throw new TypeError('Invalid webhook events');
   if (webhook.enabled !== undefined && typeof webhook.enabled !== 'boolean') throw new TypeError('Invalid webhook enabled');
   return {url: url.toString(), secret: webhook.secret, events: [...new Set(events)], enabled: webhook.enabled !== false};
 }
@@ -415,7 +491,65 @@ function parseKnjproTimestamp(...values) {
   }
   return null;
 }
-const MEDIA_TYPES = ['image', 'video', 'audio', 'document'];
+const MEDIA_TYPES = ['image', 'video', 'audio', 'document', 'sticker', 'ptt'];
+// Structured non-media payloads ride in the message body as one-line
+// markers (same convention as CRM_MEDIA, no schema migration). Values are
+// URI-encoded so names/previews can never break the marker or inject lines.
+export const knjMarker = (kind, parts) =>
+  '[CRM_' + kind + ':' + parts.map(v => encodeURIComponent(String(v ?? ''))).join(':') + ']';
+const cleanMarkerText = (v, max = 300) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+function quotedMarker(m, payload) {
+  const q = [m.quoted_message, m.quotedMessage, m.quoted, payload?.quoted_message, payload?.quoted]
+    .find(v => v && typeof v === 'object' && !Array.isArray(v));
+  const quotedId = firstString(m.quoted_message_id, m.quotedMessageId, q?.id, q?.message_id, q?.stanza_id);
+  if (!q && !quotedId) return '';
+  const preview = cleanMarkerText(firstString(m.quoted_preview, q?.body, q?.text, q?.caption, q?.content,
+    typeof q?.message === 'string' ? q.message : null) ||
+    (q?.type ? '[' + cleanMarkerText(q.type, 30) + ']' : 'Mensaje citado'));
+  const author = cleanMarkerText(firstString(q?.sender_name, q?.author, q?.push_name, q?.name) || '', 80);
+  return knjMarker('QUOTED', [quotedId || '', author, preview]);
+}
+function locationMarker(m, payload) {
+  const loc = [m.location, payload?.location].find(v => v && typeof v === 'object' && !Array.isArray(v));
+  if (!loc) return '';
+  const latitude = Number(loc.latitude ?? loc.lat ?? loc.degreesLatitude);
+  const longitude = Number(loc.longitude ?? loc.lng ?? loc.lon ?? loc.degreesLongitude);
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+      !Number.isFinite(longitude) || longitude < -180 || longitude > 180) return '';
+  return knjMarker('LOCATION', [latitude, longitude,
+    cleanMarkerText(firstString(loc.name, loc.title) || '', 120),
+    cleanMarkerText(firstString(loc.address, loc.description) || '', 200)]);
+}
+function contactMarker(m, payload, type) {
+  // m.contact is the sender identity in the KNJ contract, never a card:
+  // only an explicit card/vcard (or a contact-typed message) counts.
+  const card = [m.contact_card, m.contactCard, payload?.contact_card,
+    Array.isArray(m.contacts) ? m.contacts[0] : null,
+    type === 'contact' || type === 'contacts' ? m.card : null]
+    .find(v => v && typeof v === 'object' && !Array.isArray(v));
+  const vcard = firstString(m.vcard, m.vCard, card?.vcard, payload?.vcard);
+  let name = card ? firstString(card.name, card.display_name, card.displayName, card.full_name) : null;
+  let phone = card ? normalizeKnjproPhone(firstString(card.phone, card.number, card.waid, card.tel)) : null;
+  if (vcard) {
+    name = name || (/^FN[^:\r\n]*:(.+)$/im.exec(vcard)?.[1] || '').trim() || null;
+    phone = phone || normalizeKnjproPhone((/^TEL[^:\r\n]*:(.+)$/im.exec(vcard)?.[1] || '').trim());
+  }
+  if (!name && !phone) return '';
+  return knjMarker('CONTACT', [cleanMarkerText(name || 'Contacto', 120), phone || '']);
+}
+function reactionMarker(m, payload, type) {
+  const r = [m.reaction, payload?.reaction].find(v => v && typeof v === 'object' && !Array.isArray(v));
+  const emoji = typeof m.reaction === 'string' ? m.reaction
+    : firstString(r?.text, r?.emoji, r?.reaction, m.reaction_text, m.emoji);
+  const target = firstString(r?.target_message_id, r?.targetMessageId, r?.message_id,
+    r?.key?.id, m.target_message_id, m.reaction_target_id);
+  if (type !== 'reaction' && !r && emoji === null) return '';
+  if (!target) return '';
+  // Empty emoji = reaction removed; keep the marker so the UI can clear it.
+  // Third part = actor, so own/client reactions aggregate independently.
+  const actor = r?.from_me === true || m.from_me === true || m.fromMe === true ? 'own' : 'contact';
+  return knjMarker('REACTION', [cleanMarkerText(emoji || '', 32), target, actor]);
+}
 function normalizeKnjproMessageBody(m, payload) {
   const mediaObj = [m.media, m.attachment, m.file, payload?.media, payload?.attachment]
     .find(v => v && typeof v === 'object' && !Array.isArray(v)) || {};
@@ -424,9 +558,9 @@ function normalizeKnjproMessageBody(m, payload) {
     typeof m.media === 'string' ? m.media : null);
   const mime = String(firstString(m.mimetype, m.mime_type, m.mimeType, mediaObj.mimetype, mediaObj.mime_type) || '').toLowerCase();
   let type = String(firstString(m.type, m.message_type, m.media_type, mediaObj.type, mediaObj.kind) || 'text').toLowerCase();
-  if (type === 'sticker') type = 'image';
-  if (type === 'voice' || type === 'ptt') type = 'audio';
-  if (![...MEDIA_TYPES, 'text'].includes(type)) {
+  if (type === 'voice') type = 'ptt';
+  if (type === 'audio' && (m.ptt === true || m.voice === true || mediaObj.ptt === true)) type = 'ptt';
+  if (![...MEDIA_TYPES, 'text', 'location', 'contact', 'contacts', 'reaction'].includes(type)) {
     type = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video'
       : mime.startsWith('audio/') ? 'audio' : mime ? 'document' : 'text';
   }
@@ -437,22 +571,33 @@ function normalizeKnjproMessageBody(m, payload) {
   let body = firstString(m.caption, mediaObj.caption, m.body, m.text, m.content,
     typeof m.message === 'string' ? m.message : null, m.message?.text, payload?.body, payload?.text);
   body = body ? body.trim() : '';
+  // A marker-only body from our own echo must not duplicate structured lines.
+  if (/^\[CRM_(MEDIA|QUOTED|LOCATION|CONTACT|REACTION):/.test(body)) body = '';
   const validMediaUrl = mediaUrl && mediaUrl.length <= 2000 && /^https:\/\/[^\s<>\[\]]+$/.test(mediaUrl)
     ? mediaUrl : null;
+  const parts = [];
+  const quoted = quotedMarker(m, payload);
+  if (quoted) parts.push(quoted);
+  if (body && !['reaction', 'location', 'contact', 'contacts'].includes(type)) parts.push(body);
+  const reaction = reactionMarker(m, payload, type);
+  if (reaction) parts.push(reaction);
+  const location = locationMarker(m, payload);
+  if (location) parts.push(location);
+  const contact = contactMarker(m, payload, type);
+  if (contact) parts.push(contact);
   if (MEDIA_TYPES.includes(type) && validMediaUrl) {
     const filename = String(firstString(m.filename, m.file_name, m.fileName, mediaObj.filename, mediaObj.name) || 'Archivo multimedia')
       .replace(/[\[\]\r\n]/g, '').slice(0, 160);
-    body = (body ? body + '\n' : '') + '[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']';
-  } else if (!body) {
-    if (type !== 'text' || MEDIA_TYPES.includes(type)) body = '[WhatsApp ' + type + ']';
-    else if (m.location && typeof m.location === 'object') {
-      const {latitude, longitude} = m.location;
-      body = Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude))
-        ? '[Ubicación] https://www.google.com/maps?q=' + Number(latitude) + ',' + Number(longitude)
-        : '[WhatsApp location]';
-    } else body = '[WhatsApp ' + type + ']';
+    parts.push('[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']');
   }
-  return {type, body: body.slice(0, 10000), media_url: validMediaUrl};
+  if (m.deleted === true || payload?.deleted === true) {
+    return {type, body: '[Mensaje eliminado]', media_url: null};
+  }
+  if (!parts.length) {
+    parts.push('[WhatsApp ' + type + ']');
+  }
+  if (m.edited === true || payload?.edited === true) parts.push('[CRM_EDITED]');
+  return {type, body: parts.join('\n').slice(0, 10000), media_url: validMediaUrl};
 }
 function knjproOrigin(m, payload, event, direction) {
   // Contract (knj-bot-cloud PR35): origin is bot|human|contact|unknown.
@@ -482,7 +627,7 @@ export function normalizeKnjproLid(...values) {
 export function normalizeKnjproWebhook(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const event = String(payload.event || payload.type || '');
-  if (!['message.received', 'message.sent', 'message.status'].includes(event)) return null;
+  if (!KNJ_WEBHOOK_EVENTS.includes(event)) return null;
   const instanceId = String(payload.instance_id ?? payload.instanceId ?? '');
   if (!NUM.test(instanceId)) return null;
   const m = payload.message && typeof payload.message === 'object' && !Array.isArray(payload.message)
