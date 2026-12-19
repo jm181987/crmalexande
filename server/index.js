@@ -37,6 +37,7 @@ import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
 import {createAuthCache} from './auth-cache.js';
+import {syncContactOpportunitySafe,backfillContactOpportunitiesSafe} from './contact-opportunity-sync.js';
 const authReadCache=createAuthCache({ttlMs:15000});
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
@@ -719,7 +720,12 @@ app.delete('/api/smart-lists/:id',auth,manager,asyncRoute(async(req,res)=>{
 }));
 app.get('/api/contacts',auth,asyncRoute(async(req,res)=>{
  const u=req.user,par=p(u),search=String(req.query.search||'').slice(0,100);
- const r=await query('SELECT * FROM contacts WHERE company_id=$1'+contactScope(u)+' AND (name ILIKE $'+(par.length+1)+" OR coalesce(email,'') ILIKE $"+(par.length+1)+" OR coalesce(phone,'') ILIKE $"+(par.length+1)+') ORDER BY created_at DESC LIMIT 250',[...par,'%'+search+'%']);
+ // Chat arrivals surface here with responsible/area and latest activity,
+ // newest activity first (not creation order, which hid returning chats).
+ const contactsSql=areaExpr=>'SELECT c.*,owner.name AS owner_name,chat.conversation_id,chat.assignee_id,assignee.name AS assignee_name,'+areaExpr+' AS assignment_area,activity.last_message_at,activity.last_message,opp.id AS opportunity_id,opp.status AS opportunity_status FROM contacts c LEFT JOIN users owner ON owner.id=c.owner_id AND owner.company_id=c.company_id LEFT JOIN LATERAL (SELECT v.id AS conversation_id,v.assignee_id,'+(areaExpr==='NULL::text'?'NULL::text':'COALESCE(v.assignment_area,v.attention_area)')+' AS assignment_area FROM conversations v WHERE v.company_id=c.company_id AND v.contact_id=c.id ORDER BY v.updated_at DESC LIMIT 1) chat ON true LEFT JOIN users assignee ON assignee.id=chat.assignee_id AND assignee.company_id=c.company_id LEFT JOIN LATERAL (SELECT max(m.created_at) AS last_message_at,(array_agg(left(m.body,240) ORDER BY m.created_at DESC))[1] AS last_message FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=c.company_id AND v.contact_id=c.id AND m.direction IN (\'inbound\',\'outbound\')) activity ON true LEFT JOIN LATERAL (SELECT o.id,o.status FROM opportunities o WHERE o.company_id=c.company_id AND o.contact_id=c.id AND o.status=\'open\' AND o.deleted_at IS NULL ORDER BY o.updated_at DESC LIMIT 1) opp ON true WHERE c.company_id=$1'+contactScope(u,'c.')+' AND (c.name ILIKE $'+(par.length+1)+" OR coalesce(c.email,'') ILIKE $"+(par.length+1)+" OR coalesce(c.phone,'') ILIKE $"+(par.length+1)+') ORDER BY COALESCE(activity.last_message_at,c.updated_at,c.created_at) DESC LIMIT 250';
+ let r;
+ try{r=await query(contactsSql('chat.assignment_area'),[...par,'%'+search+'%'])}
+ catch(e){if(e?.code!=='42703')throw e;r=await query(contactsSql('NULL::text'),[...par,'%'+search+'%'])}
  res.json(r.rows);
 }));
 app.post('/api/contacts',auth,asyncRoute(async(req,res)=>{
@@ -827,8 +833,15 @@ app.put('/api/opportunities/followup-settings',auth,manager,asyncRoute(async(req
  else await query("INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config,enabled) VALUES($1,'Seguimiento de oportunidades sin respuesta','opportunity_no_reply','create_task',jsonb_build_object('days',$2),$3)",[req.user.company_id,days,enabled]);
  res.json({enabled,days});
 }));
+const contactOppBackfillAt=new Map();
 app.get('/api/opportunities',auth,asyncRoute(async(req,res)=>{
- const r=await query('SELECT o.*,c.name AS contact_name,c.phone AS contact_phone,c.email AS contact_email,c.source AS contact_source,c.tags AS contact_tags,c.notes AS contact_notes,(SELECT max(m.created_at) FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id AND m.direction IN (\'inbound\',\'outbound\')) AS last_contact_at FROM opportunities o JOIN contacts c ON c.id=o.contact_id AND c.company_id=o.company_id WHERE o.company_id=$1 AND o.deleted_at IS NULL'+(agent(req.user)?' AND (o.owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=o.contact_id AND cv.company_id=o.company_id AND cv.assignee_id=$2))':'')+' ORDER BY o.created_at DESC LIMIT 500',p(req.user));res.json(r.rows);
+ const backfillKey=req.user.company_id,lastBackfill=contactOppBackfillAt.get(backfillKey)||0;
+ if(Date.now()-lastBackfill>5*60000){contactOppBackfillAt.set(backfillKey,Date.now());await backfillContactOpportunitiesSafe(backfillKey,query)}
+ const oppSql=areaExpr=>'SELECT o.*,c.name AS contact_name,c.phone AS contact_phone,c.email AS contact_email,c.source AS contact_source,c.tags AS contact_tags,c.notes AS contact_notes,owner.name AS owner_name,chat.assignee_id,assignee.name AS assignee_name,'+areaExpr+' AS assignment_area,st.name AS stage_name,pl.name AS pipeline_name,(SELECT max(m.created_at) FROM conversations v JOIN messages m ON m.conversation_id=v.id WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id AND m.direction IN (\'inbound\',\'outbound\')) AS last_contact_at FROM opportunities o JOIN contacts c ON c.id=o.contact_id AND c.company_id=o.company_id LEFT JOIN users owner ON owner.id=o.owner_id AND owner.company_id=o.company_id LEFT JOIN pipelines pl ON pl.id=o.pipeline_id AND pl.company_id=o.company_id LEFT JOIN stages st ON st.id=o.stage_id AND st.pipeline_id=o.pipeline_id LEFT JOIN LATERAL (SELECT v.assignee_id,'+(areaExpr==='NULL::text'?'NULL::text':'COALESCE(v.assignment_area,v.attention_area)')+' AS assignment_area FROM conversations v WHERE v.company_id=o.company_id AND v.contact_id=o.contact_id ORDER BY v.updated_at DESC LIMIT 1) chat ON true LEFT JOIN users assignee ON assignee.id=chat.assignee_id AND assignee.company_id=o.company_id WHERE o.company_id=$1 AND o.deleted_at IS NULL'+(agent(req.user)?' AND (o.owner_id=$2 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=o.contact_id AND cv.company_id=o.company_id AND cv.assignee_id=$2))':'')+' ORDER BY COALESCE(o.updated_at,o.created_at) DESC LIMIT 500';
+ let r;
+ try{r=await query(oppSql('chat.assignment_area'),p(req.user))}
+ catch(e){if(e?.code!=='42703')throw e;r=await query(oppSql('NULL::text'),p(req.user))}
+ res.json(r.rows);
 }));
 // Bulk add existing contacts to a pipeline stage; never duplicate a contact or an existing deal in that pipeline.
 app.post('/api/opportunities/bulk-from-contacts',auth,asyncRoute(async(req,res)=>{
@@ -918,6 +931,8 @@ app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)
    if(provider.rows[0]?.provider==='knjpro')await query('UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',[r.rows[0].contact_id,assignee,req.user.company_id]);
   }catch{/* provider table optional; assignment already saved */}
  }
+ // Manual assignment also reflects in Contactos/Oportunidades at once.
+ await syncContactOpportunitySafe({companyId:req.user.company_id,conversationId:req.params.id},query);
  res.json(r.rows[0]);
 }));
 app.post('/api/conversations/:id/read',auth,asyncRoute(async(req,res)=>{

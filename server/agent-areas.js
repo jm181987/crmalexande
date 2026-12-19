@@ -12,6 +12,8 @@
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
 // in the CRM Zarko database.
 
+import {syncContactOpportunitySafe} from './contact-opportunity-sync.js';
+
 export const AREA_MIN_CONFIDENCE = 0.65;
 
 export const DEFAULT_AREA_RULES = [
@@ -685,7 +687,14 @@ export async function routeConversationsByArea(companyId, items, queryFn) {
   let routing;
   try { routing = await loadAreaRouting(companyId, queryFn); }
   catch (error) {
-    if (missingSchema(error)) return {assigned: 0, general_queue: 0, no_agent: 0, skipped: unique.length};
+    if (missingSchema(error)) {
+      // Areas SQL pending must not stop Contactos/Oportunidades syncing.
+      for (const item of unique) {
+        await syncContactOpportunitySafe(
+          {companyId, conversationId: item.conversationId}, queryFn);
+      }
+      return {assigned: 0, general_queue: 0, no_agent: 0, skipped: unique.length};
+    }
     throw error;
   }
   const summary = {assigned: 0, general_queue: 0, no_agent: 0, skipped: 0};
@@ -705,7 +714,13 @@ export async function routeConversationsByArea(companyId, items, queryFn) {
 // Fire-and-forget wrapper for webhook paths: routing must never break
 // message ingestion for any provider.
 export function routeInboundByArea(args, queryFn, preloaded = null) {
-  return routeConversationByArea(args, queryFn, preloaded).then(result => {
+  return routeConversationByArea(args, queryFn, preloaded).then(async result => {
+    // Every arriving/assigned chat also updates Contactos (responsible,
+    // area, latest activity) and its single open opportunity, whatever
+    // the routing outcome (assigned, queued, manual, areas SQL pending).
+    const sync = await syncContactOpportunitySafe(
+      {companyId: args.companyId, conversationId: args.conversationId}, queryFn);
+    if (sync) result = {...result, contact_opportunity: sync};
     if (!result.routed && ['disabled', 'no_agent', 'sql_pending'].includes(result.reason)) {
       console.warn('[agent-area] calculated but not assigned:', {
         company_id: args.companyId, conversation_id: args.conversationId,
@@ -713,8 +728,10 @@ export function routeInboundByArea(args, queryFn, preloaded = null) {
         confidence: result.decision?.confidence ?? null});
     }
     return result;
-  }).catch(error => {
+  }).catch(async error => {
     console.warn('[agent-area] routing skipped:', error?.code || error?.message);
+    await syncContactOpportunitySafe(
+      {companyId: args.companyId, conversationId: args.conversationId}, queryFn);
     return {routed: false, reason: 'error'};
   });
 }
