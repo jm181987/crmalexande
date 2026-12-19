@@ -16,8 +16,15 @@
 // created and active. The sector named by the attending bot's own reply
 // overrides generic inbound keywords (comprar -> Ventas) only when it is
 // one of those valid areas.
-// Manual assignment always
-// wins (assignment_manual). Everything is scoped by company_id and the
+// A clear new topic reassigns even with a responsible already loaded:
+// a specific product area (TV -> Electrónicos) beats generic Ventas
+// («quiero comprar una tv» is >=65%, never sunk by that ambiguity), an
+// explicit customer transfer («transferime a Bazar» / «me transfiram
+// para o bazar») assigns that valid area, and «quiero hablar con una
+// persona» assigns a human and pauses the AI. Manual assignment
+// (assignment_manual) only stops weak/generic routing, with the reason
+// recorded; an explicit request or a clear product of another active
+// area reassigns over it. Everything is scoped by company_id and the
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
 // in the CRM Zarko database.
 
@@ -85,22 +92,143 @@ export function cleanKeywords(value) {
   return out;
 }
 
+// --- Derived keywords -------------------------------------------------------
+// An area loaded only on an agent (no rule row, no keywords typed) must
+// still route by its products, not only by its name: Electrónicos by
+// tv/televisor, Bazar by vaso/olla/plato, etc. Known es/pt lexicons are
+// derived from the area name and merged with any rule keywords; they
+// never create an area — they only classify into areas that already
+// exist and are active in this company.
+const AREA_LEXICON = {
+  electronicos: ['tv', 'televisor', 'televisores', 'smart tv', 'celular',
+    'celulares', 'smartphone', 'iphone', 'notebook', 'laptop', 'computadora',
+    'computador', 'tablet', 'auriculares', 'fone de ouvido', 'parlante',
+    'caixa de som', 'consola', 'playstation', 'xbox', 'monitor', 'teclado',
+    'mouse', 'impresora', 'impressora', 'camara', 'camera', 'cargador',
+    'carregador'],
+  informatica: ['notebook', 'laptop', 'computadora', 'computador', 'pc',
+    'monitor', 'teclado', 'mouse', 'impresora', 'impressora', 'disco',
+    'memoria', 'procesador', 'placa de video'],
+  celulares: ['celular', 'celulares', 'smartphone', 'iphone', 'android',
+    'cargador', 'carregador', 'funda', 'capinha'],
+  electrodomesticos: ['heladera', 'geladeira', 'lavarropas', 'maquina de lavar',
+    'aire acondicionado', 'ar condicionado', 'microondas', 'cocina',
+    'fogao', 'horno', 'forno', 'freezer', 'licuadora', 'liquidificador'],
+  bazar: ['vaso', 'vasos', 'copo', 'copos', 'plato', 'platos', 'prato',
+    'pratos', 'olla', 'ollas', 'panela', 'panelas', 'sarten', 'frigideira',
+    'cubiertos', 'talheres', 'taza', 'xicara', 'jarra', 'bandeja',
+    'utensilios', 'utensilios de cocina', 'termo', 'cuchillo',
+    'faca', 'cuchara', 'colher', 'tenedor', 'garfo', 'fuente', 'travessa',
+    'hervidor', 'chaleira', 'cafetera', 'cafeteira', 'tostadora',
+    'torradeira', 'vajilla', 'louca'],
+  hogar: ['sofa', 'sillon', 'mesa', 'silla', 'cadeira', 'cama', 'colchon',
+    'colchao', 'lampara', 'luminaria', 'cortina', 'alfombra', 'tapete',
+    'espejo', 'espelho'],
+  muebles: ['sofa', 'sillon', 'mesa', 'silla', 'cadeira', 'cama', 'colchon',
+    'colchao', 'ropero', 'guarda roupa', 'escritorio', 'estanteria',
+    'estante', 'mueble', 'movel', 'moveis'],
+  cosmeticos: ['labial', 'batom', 'crema', 'creme', 'maquillaje',
+    'maquiagem', 'shampoo', 'acondicionador', 'condicionador', 'esmalte',
+    'rimel', 'base de maquillaje', 'perfume'],
+  perfumeria: ['perfume', 'perfumes', 'fragancia', 'colonia', 'eau de toilette'],
+  jugueteria: ['juguete', 'juguetes', 'brinquedo', 'brinquedos', 'muneca',
+    'boneca', 'pelota', 'bola', 'peluche', 'rompecabezas', 'quebra cabeca'],
+  ropa: ['remera', 'camiseta', 'pantalon', 'calca', 'vestido', 'campera',
+    'jaqueta', 'buzo', 'moletom', 'short', 'bermuda', 'pollera', 'saia'],
+  vestimenta: ['remera', 'camiseta', 'pantalon', 'calca', 'vestido',
+    'campera', 'jaqueta', 'buzo', 'moletom'],
+  calzado: ['zapatillas', 'tenis', 'zapatos', 'sapatos', 'botas', 'sandalias',
+    'chinelas', 'ojotas'],
+  deportes: ['pelota', 'bola', 'bicicleta', 'bike', 'mancuernas', 'halteres',
+    'raqueta', 'raquete', 'carpa', 'barraca', 'cana de pescar'],
+  libreria: ['libro', 'libros', 'livro', 'livros', 'cuaderno', 'caderno',
+    'lapiz', 'lapis', 'lapicera', 'caneta', 'mochila'],
+  papeleria: ['cuaderno', 'caderno', 'lapiz', 'lapis', 'lapicera', 'caneta',
+    'papel', 'mochila', 'carpeta', 'pasta'],
+  ferreteria: ['taladro', 'furadeira', 'martillo', 'martelo', 'tornillo',
+    'parafuso', 'pintura', 'tinta', 'herramienta', 'ferramenta', 'llave',
+    'chave'],
+  farmacia: ['medicamento', 'remedio', 'pastilla', 'comprimido', 'vitamina',
+    'jarabe', 'xarope'],
+  optica: ['lentes', 'oculos', 'anteojos', 'armazon', 'armacao',
+    'lentes de contacto'],
+  joyeria: ['anillo', 'anel', 'collar', 'colar', 'pulsera', 'pulseira',
+    'aros', 'brinco', 'reloj', 'relogio', 'cadena', 'corrente'],
+  automotriz: ['auto', 'carro', 'neumatico', 'pneu', 'bateria', 'aceite',
+    'oleo', 'freno', 'freio', 'amortiguador'],
+  supermercado: ['arroz', 'fideos', 'macarrao', 'aceite', 'oleo', 'yerba',
+    'erva mate', 'azucar', 'acucar', 'harina', 'farinha', 'leche', 'leite'],
+  almacen: ['arroz', 'fideos', 'macarrao', 'yerba', 'erva mate', 'azucar',
+    'acucar', 'harina', 'farinha'],
+  ventas: ['precio', 'precios', 'comprar', 'compra', 'cotizacion',
+    'presupuesto', 'catalogo', 'vendas', 'preco', 'orcamento'],
+  soporte: ['soporte', 'no funciona', 'error', 'problema', 'suporte',
+    'nao funciona'],
+  cobranzas: ['factura', 'fatura', 'pago', 'pagamento', 'pagar', 'deuda',
+    'cobranza', 'cobranca', 'boleto', 'vencimiento']
+};
+// Product areas: a matched product of one of these is a clear topic that
+// beats generic purchase intent (comprar/precio -> Ventas).
+const PRODUCT_AREAS = new Set(Object.keys(AREA_LEXICON).filter(k =>
+  !['ventas', 'soporte', 'cobranzas'].includes(k)));
+const GENERIC_AREA_KEYS = new Set(['ventas', 'vendas', 'sales', 'comercial',
+  'atencion', 'atendimento', 'atencion-al-cliente', 'general']);
+export const isGenericArea = area => GENERIC_AREA_KEYS.has(areaKey(area));
+// Purchase-intent words alone never prove a topic change.
+const GENERIC_KEYWORDS = new Set(['comprar', 'compra', 'compro', 'precio',
+  'precios', 'preco', 'precos', 'cotizacion', 'presupuesto', 'orcamento',
+  'catalogo', 'quiero', 'quero', 'consulta', 'consultar', 'info',
+  'informacion', 'informacao', 'price', 'buy', 'quote', 'catalog',
+  'vendas', 'ventas']);
+
+export function derivedAreaKeywords(area, keywords = []) {
+  const tokens = normalizeAreaText(area).split(' ').filter(Boolean);
+  const derived = [];
+  for (const token of tokens) {
+    if (AREA_LEXICON[token]) derived.push(...AREA_LEXICON[token]);
+  }
+  if (AREA_LEXICON[areaKey(area)]) derived.push(...AREA_LEXICON[areaKey(area)]);
+  return cleanKeywords([...cleanKeywords(keywords), ...derived]);
+}
+const isProductArea = area => normalizeAreaText(area).split(' ')
+  .some(token => PRODUCT_AREAS.has(token));
+
 // Extract an AI routing signal from any provider payload shape
 // (KNJ routing:{area,confidence}, BuilderBot area/department/intent...).
 // The AI that attends manages the event: sector + percentage travel with
-// the message so the CRM can assign at >=65% or queue with a reason.
+// the message so the CRM can assign at >=65% or queue with a reason. A
+// human handoff signal (routing.human / human_requested / needs_human,
+// or area «humano») travels too and assigns a person, pausing the AI.
+const HUMAN_AREA_KEYS = new Set(['humano', 'humana', 'human', 'persona',
+  'pessoa', 'asesor', 'asesora', 'atendente', 'agente-humano',
+  'atencion-humana', 'atendimento-humano', 'human-agent']);
+const truthyFlag = value => value === true || value === 1 ||
+  (typeof value === 'string' &&
+   ['true', 'yes', 'si', 'sim', '1'].includes(normalizeAreaText(value)));
 export function extractRoutingSignal(...sources) {
   for (const src of sources) {
     if (!src || typeof src !== 'object') continue;
     const r = src.routing && typeof src.routing === 'object' ? src.routing : src;
-    const area = cleanAreaName(r.area ?? r.department ?? r.sector ?? r.intent_area ??
+    const human = truthyFlag(r.human) || truthyFlag(r.human_requested) ||
+      truthyFlag(r.needs_human) || truthyFlag(r.human_handoff) ||
+      truthyFlag(src.human_requested) || truthyFlag(src.needs_human);
+    const rawArea = cleanAreaName(r.area ?? r.department ?? r.sector ??
+      r.intent_area ??
       (typeof r.intent === 'string' && r.intent.length <= 60 ? r.intent : null));
-    if (!area) continue;
+    const area = rawArea && HUMAN_AREA_KEYS.has(areaKey(rawArea)) ? null : rawArea;
+    if (!area && !human && !(rawArea && HUMAN_AREA_KEYS.has(areaKey(rawArea)))) {
+      continue;
+    }
     const rawConf = r.confidence ?? r.routing_confidence ?? r.intent_confidence ??
       r.percentage ?? r.percent ?? r.score;
     const confidence = rawConf === null || rawConf === undefined || rawConf === ''
       ? null : Number(rawConf);
-    return {area, confidence: Number.isFinite(confidence) ? confidence : null};
+    const signal = {area,
+      confidence: Number.isFinite(confidence) ? confidence : null};
+    if (human || (rawArea && HUMAN_AREA_KEYS.has(areaKey(rawArea)))) {
+      signal.human = true;
+    }
+    return signal;
   }
   return null;
 }
@@ -153,7 +281,10 @@ export function mergeAreaRules(rules = [], agents = []) {
       const area = cleanAreaName(name);
       if (!area || seen.has(areaKey(area)) || inactive.has(areaKey(area))) continue;
       seen.add(areaKey(area));
-      out.push({area, keywords: [area], enabled: true, priority: 10,
+      // Agent-loaded areas route by products/keywords derived from the
+      // area name too, not only by the name itself.
+      out.push({area, keywords: derivedAreaKeywords(area, [area]),
+        enabled: true, priority: isProductArea(area) ? 20 : 10,
         from_agent: true});
     }
   }
@@ -162,6 +293,20 @@ export function mergeAreaRules(rules = [], agents = []) {
 
 export const rejectedAreaReason = area =>
   'área no registrada/inactiva: ' + cleanAreaName(area);
+
+function scanRegisteredArea(raw, registered) {
+  const haystack = ' ' + normalizeAreaText(raw) + ' ';
+  let best = null;
+  for (const name of registered) {
+    const needle = ' ' + normalizeAreaText(name) + ' ';
+    const at = haystack.lastIndexOf(needle);
+    if (at >= 0 && (!best || at > best.at ||
+        (at === best.at && name.length > best.name.length))) {
+      best = {name, at};
+    }
+  }
+  return best ? best.name : null;
+}
 
 function botNamedAreaCandidate(botText = '', rules = []) {
   const raw = String(botText || '').trim();
@@ -186,22 +331,19 @@ function botNamedAreaCandidate(botText = '', rules = []) {
     }
     if (kept.length && !['sector','setor','area','departamento','equipo',
         'equipe','responsable'].includes(normalizeAreaText(kept[0]))) {
+      // «Te derivo con Ana, de Bazar»: the explicit capture is the
+      // agent's name, not an area. Scan the registered areas in the
+      // whole reply first; only when none is named is the captured
+      // word an unregistered/inactive area attempt.
+      const scanned = scanRegisteredArea(raw, registered);
+      if (scanned) return {area: scanned, valid: true};
       return {area: cleanAreaName(kept.join(' ')), valid: false};
     }
   }
   // 2) Any active company area named in the reply (last mention is
   //    the bot's final word on the sector).
-  const haystack = ' ' + normalizeAreaText(raw) + ' ';
-  let best = null;
-  for (const name of registered) {
-    const needle = ' ' + normalizeAreaText(name) + ' ';
-    const at = haystack.lastIndexOf(needle);
-    if (at >= 0 && (!best || at > best.at ||
-        (at === best.at && name.length > best.name.length))) {
-      best = {name, at};
-    }
-  }
-  return best ? {area: best.name, valid: true} : null;
+  const scanned = scanRegisteredArea(raw, registered);
+  return scanned ? {area: scanned, valid: true} : null;
 }
 
 // Valid (active, user-created) area named by the bot, or null.
@@ -217,11 +359,57 @@ export function extractRejectedBotArea(botText = '', rules = []) {
   return candidate && !candidate.valid ? candidate.area : null;
 }
 
+// Customer asks for a person (es/pt/en): «quiero hablar con una
+// persona», «quero falar com um atendente», «atención humana»...
+const HUMAN_REQUEST =
+  /\b(hablar|habla|hablo|falar|fala|talk|speak)\b[^.!?\n]{0,30}\b(persona|pessoa|humano|humana|asesor|asesora|atendente|vendedor|vendedora|agente|alguien|alguem|human|person)\b|\b(quiero|quisiera|necesito|quero|preciso|pasame|pasenme|derivame|transferime|me passe|me transfira)\b[^.!?\n]{0,25}\b(una persona|un humano|una humana|un asesor|uma pessoa|um humano|um atendente|uma atendente|atencion humana|atendimento humano)\b|\b(atencion humana|atendimento humano|human agent|agente humano)\b/;
+export const detectHumanRequest = (text = '', signal = null) =>
+  signal?.human === true ||
+  (signal?.area && HUMAN_AREA_KEYS.has(areaKey(signal.area))) ||
+  HUMAN_REQUEST.test(normalizeAreaText(text));
+
+// Explicit customer transfer (es/pt): «transferime a Bazar», «pasame con
+// Electrónicos», «me transfiram para o bazar», «quero falar com o bazar».
+// Only a valid active area of this company is assigned; naming an
+// unregistered one is a rejected attempt, never created.
+const TRANSFER_INTENT =
+  /\b(transferime|transferirme|transfiereme|transferime|pasame|pasenme|pasame|derivame|derivenme|encaminame|conectame|me transfiram|me transfira|transfira me|me passe|me passem|me encaminhe|me encaminhem|quero falar com|quiero hablar con|quiero hablar|quero falar|hablar con|falar com|transfer me|connect me)\b/;
+export function extractExplicitTransfer(text = '', rules = []) {
+  const raw = String(text || '').trim();
+  if (!raw || !TRANSFER_INTENT.test(normalizeAreaText(raw))) return null;
+  const registered = activeAreaNames(rules);
+  const scanned = scanRegisteredArea(raw, registered);
+  if (scanned) return {area: scanned, valid: true};
+  const explicit = raw.match(
+    /(?:transferime|transferirme|transfiereme|pasame|pasenme|derivame|derivenme|encaminame|conectame|transfiram|transfira|passe|passem|encaminhe|encaminhem|hablar|falar)\b[^.!?\n]{0,30}?(?:\ba\b|\bal\b|\bpara\b|\bcon\b|\bcom\b|\bto\b|\bwith\b)\s+(?:el\s+|la\s+|los\s+|las\s+|o\s+|a\s+|os\s+|as\s+|the\s+|un\s+|una\s+|um\s+|uma\s+)?([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})/iu);
+  if (!explicit) return null;
+  const kept = [];
+  for (const word of explicit[1].trim().split(/\s+/)) {
+    if (BOT_AREA_STOP.has(normalizeAreaText(word))) break;
+    kept.push(word);
+  }
+  if (!kept.length) return null;
+  const candidate = kept.join(' ');
+  // «hablar con una persona» is a human request, not an invalid area.
+  if (HUMAN_AREA_KEYS.has(areaKey(candidate)) ||
+      ['persona', 'pessoa', 'alguien', 'alguem'].includes(
+        normalizeAreaText(kept[0]))) return null;
+  for (let n = kept.length; n >= 1; n--) {
+    const part = kept.slice(0, n).join(' ');
+    const match = registered.find(name => areaKey(name) === areaKey(part));
+    if (match) return {area: match, valid: true};
+  }
+  return {area: cleanAreaName(candidate), valid: false};
+}
+
 // Pure classifier. rules: [{area, keywords, enabled, priority}].
 // signal: optional bot hint {area, confidence} (KNJ webhook metadata).
 // botText: the attending bot's reply; the sector it names mandates over
 // generic inbound keywords. Returns {area, confidence, matched, source}.
-export function classifyConversation({text = '', rules = [], signal = null, botText = ''} = {}) {
+export function classifyConversation({text = '', rules = [], signal = null, botText = '',
+  // Context classification (last inbound messages) must not re-fire an
+  // old human/transfer request on a new vague message.
+  allowExplicitHuman = true} = {}) {
   const validRules = activeAreaRules(rules);
   const haystack = ' ' + normalizeAreaText(text) + ' ';
   const scored = [];
@@ -229,37 +417,59 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     const area = cleanAreaName(rule.area ?? rule.area_name);
     if (!area) continue;
     const matched = [];
-    let score = 0;
+    let score = 0, product = false, specific = false;
     // The area name itself always counts: a customer asking for «bazar»
     // must route to the Bazar area even when its rule has no keywords
     // loaded (the usual case for user-created areas).
     const areaNeedle = normalizeAreaText(area);
     if (areaNeedle && haystack.includes(' ' + areaNeedle + ' ')) {
-      matched.push(area); score += 2;
+      matched.push(area); score += 2; specific = true;
+      if (isProductArea(area)) product = true;
     }
-    for (const keyword of cleanKeywords(rule.keywords)) {
+    // Rule keywords plus the lexicon derived from the area name, so an
+    // agent-loaded area with no typed keywords routes by its products.
+    const matchedNeedles = [];
+    for (const keyword of derivedAreaKeywords(area, rule.keywords)) {
       const needle = normalizeAreaText(keyword);
       if (!needle || needle === areaNeedle) continue;
+      // No double counting overlapping stems («comprar» also matching
+      // «compra», «televisor» inside «televisores»).
+      if (matchedNeedles.some(m => m.includes(needle) ||
+          needle.includes(m))) continue;
       if (haystack.includes(' ' + needle + ' ') ||
           (needle.length >= 5 && haystack.includes(needle))) {
+        matchedNeedles.push(needle);
         matched.push(keyword);
-        score += needle.includes(' ') ? 2 : 1;
+        const genericKw = GENERIC_KEYWORDS.has(needle);
+        const productKw = isProductArea(area) && !genericKw;
+        if (productKw) product = true;
+        if (!genericKw) specific = true;
+        // A concrete product («tv») outweighs generic purchase intent
+        // («comprar» -> Ventas): «quiero comprar una tv» is Electrónicos
+        // >=65%, not a ~54% tie sunk by ambiguity.
+        score += (needle.includes(' ') ? 2 : 1) + (productKw ? 1 : 0);
       }
     }
-    if (score > 0) scored.push({area, score, matched,
+    if (score > 0) scored.push({area, score, matched, product, specific,
+      generic: isGenericArea(area),
       priority: Number(rule.priority) || 0});
   }
-  scored.sort((a, b) => b.score - a.score || b.priority - a.priority ||
-    a.area.localeCompare(b.area));
+  scored.sort((a, b) => b.score - a.score ||
+    (a.generic === b.generic ? 0 : a.generic ? 1 : -1) ||
+    b.priority - a.priority || a.area.localeCompare(b.area));
 
   let best = null;
   if (scored.length) {
     const [top, second] = scored;
-    const ambiguity = second ? second.score / top.score : 0;
+    let ambiguity = second ? second.score / top.score : 0;
+    // Generic Ventas competing with a specific product area is not real
+    // ambiguity: the product topic wins.
+    if (second?.generic && top.product) ambiguity *= 0.25;
     const confidence = Math.min(0.97,
       0.58 + 0.14 * Math.min(top.score, 3) - 0.18 * ambiguity);
     best = {area: top.area, confidence: Number(confidence.toFixed(3)),
-      matched: top.matched, source: 'keywords'};
+      matched: top.matched, source: 'keywords',
+      product: top.product, specific: top.specific, generic: top.generic};
   }
 
   const signalArea = cleanAreaName(signal?.area);
@@ -277,9 +487,16 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     }
   };
   noteRejected(extractRejectedBotArea(botText, validRules));
-  const validSignalArea = signalArea
+  const humanSignal = signal?.human === true ||
+    (signalArea && HUMAN_AREA_KEYS.has(areaKey(signalArea)));
+  const validSignalArea = signalArea && !humanSignal
     ? canonicalActiveArea(signalArea, validRules) : null;
-  if (signalArea && !validSignalArea) noteRejected(signalArea);
+  if (signalArea && !validSignalArea && !humanSignal) {
+    noteRejected(signalArea);
+  }
+  const explicit = allowExplicitHuman
+    ? extractExplicitTransfer(text, validRules) : null;
+  if (explicit && !explicit.valid) noteRejected(explicit.area);
   const withRejected = decision => {
     if (!rejected.length) return decision;
     const rejected_area = rejected[0];
@@ -291,6 +508,24 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     }
     return {...decision, rejected_area, rejected_reason};
   };
+  // Human request wins: assign a person (the valid area named, if any,
+  // else current/available responsible) and pause the AI.
+  if (allowExplicitHuman && detectHumanRequest(text, signal)) {
+    const area = explicit?.valid ? explicit.area
+      : validSignalArea || extractBotNamedArea(botText, validRules) ||
+        (best && best.confidence >= AREA_MIN_CONFIDENCE ? best.area : null);
+    return withRejected({area, confidence: 0.95, matched: [],
+      source: 'human_request', human: true, specific: true,
+      detail: 'el cliente pidió hablar con una persona'});
+  }
+  // Explicit customer transfer to a valid active area assigns it,
+  // whatever the generic keywords or a weak bot signal say.
+  if (explicit?.valid) {
+    return withRejected({area: explicit.area, confidence: 0.95,
+      matched: [explicit.area], source: 'explicit_transfer',
+      explicit: true, specific: true,
+      detail: 'el cliente pidió transferir a ' + explicit.area});
+  }
   // The bot-named sector mandates over generic keywords (comprar ->
   // Ventas must not bury the Bazar the bot already named) when Bazar is
   // an active area created by the user in this company.
@@ -301,20 +536,27 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     return withRejected({area: botArea,
       confidence: sameSignal && Number.isFinite(rawConf) && signalConfidence >= AREA_MIN_CONFIDENCE
         ? signalConfidence : 0.9,
-      matched: [], source: 'bot_reply',
+      matched: [], source: 'bot_reply', specific: true,
       detail: 'respuesta del bot nombra el sector ' + botArea});
   }
   if (validSignalArea) {
-    // A bot routing signal likewise mandates its area over keywords when
-    // that area is active/registered; its own confidence still decides
-    // >=65% vs queue-with-reason.
     if (best && areaKey(best.area) === areaKey(validSignalArea)) {
-      best = {area: best.area,
+      best = {...best,
         confidence: Math.max(best.confidence, signalConfidence),
-        matched: best.matched, source: 'keywords+bot'};
+        source: 'keywords+bot'};
+    } else if (best && best.confidence >= AREA_MIN_CONFIDENCE &&
+        signalConfidence < AREA_MIN_CONFIDENCE) {
+      // A weak (<65%) bot signal never buries reliable keywords.
+      best = {...best, signal_ignored: validSignalArea,
+        detail: 'señal del bot ' + validSignalArea + ' ' +
+          Math.round(signalConfidence * 100) +
+          '% < 65% ignorada; mandan las palabras clave'};
     } else {
+      // A confident bot signal mandates its valid area over keywords;
+      // a weak one with no reliable keywords queues with its reason.
       best = {area: validSignalArea, confidence: signalConfidence,
-        matched: [], source: 'bot'};
+        matched: [], source: 'bot', specific: false,
+        generic: isGenericArea(validSignalArea)};
     }
   }
   return withRejected(best);
@@ -501,7 +743,7 @@ export async function maybeSendDerivationNotice(
         Number(confidence) < AREA_MIN_CONFIDENCE) {
       return {sent: false, reason: 'below_threshold'};
     }
-    if (row.attention_mode === 'human') {
+    if (row.attention_mode === 'human' && !routing?.human_request) {
       return {sent: false, reason: 'human_attention'};
     }
     if (botReplyNamesAgent(botText, agentName, area)) {
@@ -588,20 +830,123 @@ async function loadAreaRouting(companyId, queryFn) {
     agents: agents.rows};
 }
 
+// «Quiero hablar con una persona» (or routing.human from the bot):
+// a human takes the chat and the AI pauses on every attending provider
+// (KNJ + BuilderBot/Evolution local/remote pause, best-effort and
+// reported). Assignment event recorded so the new responsible gets
+// the modal; a duplicate delivery with the same responsible already in
+// human attention does not re-alert.
+async function assignHumanRequest({companyId, conversationId, current,
+  routing, decision, pauseDeps = null}, queryFn) {
+  const area = decision.area &&
+    canonicalActiveArea(decision.area, routing.rules)
+    ? canonicalActiveArea(decision.area, routing.rules) : null;
+  let agent = area ? chooseAreaAgent(routing.agents, area) : null;
+  let fallback = false;
+  if (!agent && current.assignee_id) {
+    agent = routing.agents.find(a =>
+      String(a.id) === String(current.assignee_id)) || null;
+  }
+  if (!agent) {
+    agent = chooseFallbackResponsible(routing.agents);
+    fallback = Boolean(agent);
+  }
+  const finalArea = area || current.assignment_area ||
+    cleanAreaName(agent?.agent_area ?? agent?.area) || null;
+  const reason = 'Atención humana pedida por el cliente' +
+    (finalArea ? ' · ' + finalArea : '') +
+    (agent ? ' · asignado a ' + (agent.name || 'responsable') : '') +
+    ' · IA pausada';
+  if (!agent) {
+    return {routed: false, reason: 'no_agent', human_request: true,
+      decision, detail: reason + ' · sin responsable activo en la empresa'};
+  }
+  let alreadyHuman = false;
+  try {
+    const att = await queryFn(
+      `SELECT attention_mode FROM conversations
+        WHERE id=$1 AND company_id=$2`, [conversationId, companyId]);
+    alreadyHuman = att.rows[0]?.attention_mode === 'human' &&
+      String(current.assignee_id || '') === String(agent.id);
+  } catch { /* attention columns pending: assignment still applies */ }
+  const changed = String(current.assignee_id || '') !== String(agent.id) ||
+    areaKey(current.assignment_area) !== areaKey(finalArea) ||
+    current.assignment_source !== 'human_request' || !alreadyHuman;
+  try {
+    await queryFn(
+      `UPDATE conversations
+          SET assignee_id=$3,assignment_area=$4,
+              assignment_source='human_request',assignment_reason=$5,
+              assignment_confidence=$6,assignment_manual=true,
+              attention_mode='human',attention_area=$4,attention_by=$3,
+              attention_updated_at=now(),assignment_updated_at=now(),
+              updated_at=now()
+        WHERE id=$1 AND company_id=$2`,
+      [conversationId, companyId, agent.id, finalArea, reason,
+       decision.confidence]);
+  } catch (e) {
+    if (!missingSchema(e)) throw e;
+    await queryFn(
+      `UPDATE conversations
+          SET assignee_id=$3,assignment_area=$4,
+              assignment_source='human_request',assignment_reason=$5,
+              assignment_confidence=$6,assignment_manual=true,
+              assignment_updated_at=now(),updated_at=now()
+        WHERE id=$1 AND company_id=$2`,
+      [conversationId, companyId, agent.id, finalArea, reason,
+       decision.confidence]);
+  }
+  await queryFn(
+    'UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
+    [current.contact_id, agent.id, companyId]).catch(() => {});
+  // Pause the attending AI (both providers, so a switch never revives
+  // it). One bounded attempt, only on a human request; failures are
+  // reported, never silently assumed paused.
+  let aiPaused = false, pauseWarning = null;
+  try {
+    const contact = await queryFn(
+      'SELECT phone FROM contacts WHERE id=$1 AND company_id=$2',
+      [current.contact_id, companyId]);
+    const phone = contact.rows[0]?.phone;
+    if (phone) {
+      const {setAllAiPaused} = await import('./human-takeover.js');
+      const pause = await setAllAiPaused(
+        {companyId, phone, paused: true, userId: agent.id}, queryFn,
+        pauseDeps || {});
+      aiPaused = pause.knj?.remote_applied === true ||
+        pause.builderbot?.remote_applied === true ||
+        pause.knj?.paused === true || pause.builderbot?.paused === true;
+      if (pause.warnings?.length) pauseWarning = pause.warnings.join(',');
+    }
+  } catch (e) {
+    pauseWarning = e?.code || e?.message || 'pause_failed';
+  }
+  if (changed) {
+    await recordEvent(queryFn, companyId, conversationId, agent.id,
+      finalArea, 'human_request', reason, decision.confidence);
+  }
+  return {routed: true, human_request: true, attention_mode: 'human',
+    ai_paused: aiPaused, ...(pauseWarning ? {pause_warning: pauseWarning} : {}),
+    agent_id: agent.id, agent_name: agent.name,
+    agent_display_name: agentDisplayName(agent.name),
+    derivation_message: derivationMessage(agent.name, finalArea),
+    area: finalArea, confidence: decision.confidence, reason,
+    fallback, source: 'human_request', changed};
+}
+
 export async function routeConversationByArea(
-  {companyId, conversationId, text = '', signal = null, botText = ''}, queryFn, preloaded = null) {
+  {companyId, conversationId, text = '', signal = null, botText = '',
+   pauseDeps = null}, queryFn, preloaded = null) {
   try {
     const routing = preloaded || await loadAreaRouting(companyId, queryFn);
     const minConfidence = AREA_MIN_CONFIDENCE;
 
     const conv = await queryFn(
       `SELECT id,contact_id,assignee_id,assignment_area,assignment_source,
-              assignment_manual
-         FROM conversations WHERE id=$1 AND company_id=$2`,
+              assignment_reason,assignment_manual FROM conversations WHERE id=$1 AND company_id=$2`,
       [conversationId, companyId]);
     if (!conv.rowCount) return {routed: false, reason: 'not_found'};
     const current = conv.rows[0];
-    if (current.assignment_manual) return {routed: false, reason: 'manual'};
 
     // Classify with a little context: the last few inbound messages.
     let context = String(text || '');
@@ -613,14 +958,17 @@ export async function routeConversationByArea(
       if (bodies.length) context = bodies.join('\n');
     } catch { /* latest text alone is enough */ }
 
-    // A new message that clearly states a different need reclassifies the
-    // chat; a vague follow-up falls back to recent context and keeps the
-    // current responsible. Manual assignment was already excluded above.
+    // The latest message decides when it carries any topic signal
+    // (product, explicit transfer, human request, bot sector/signal,
+    // even a weak or rejected one): reclassifying the last 5 inbound
+    // must not drag the previous area over a new topic. Only a vague
+    // follow-up («gracias») with no signal at all falls back to recent
+    // context and keeps the current responsible.
     const latestDecision = classifyConversation(
       {text, rules: routing.rules, signal, botText});
-    const decision = latestDecision && latestDecision.confidence >= minConfidence
-      ? latestDecision
-      : classifyConversation({text: context, rules: routing.rules, signal, botText});
+    const decision = latestDecision || classifyConversation(
+      {text: context, rules: routing.rules, signal, botText,
+       allowExplicitHuman: false});
     const confident = decision && decision.confidence >= minConfidence &&
       !decision.rejected_area ||
       (decision && decision.confidence >= minConfidence &&
@@ -636,6 +984,59 @@ export async function routeConversationByArea(
             ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
             : 'Área ' + decision.area + ' · señal del bot') + rejectedNote
       : decision?.rejected_reason || 'Sin área clara';
+
+    // Human request: assign a person and pause the AI, even over a
+    // manual assignment. The valid area named (if any) picks its agent;
+    // otherwise the current responsible stays, else the available one.
+    if (decision?.human) {
+      return assignHumanRequest({companyId, conversationId, current,
+        routing, decision, pauseDeps}, queryFn);
+    }
+
+    // Vague follow-up with a responsible already attending: context
+    // classification must not drag an older topic back over them.
+    if (!latestDecision && current.assignee_id && current.assignment_area &&
+        ['area', 'manual', 'human_request'].includes(current.assignment_source) &&
+        canonicalActiveArea(current.assignment_area, routing.rules)) {
+      return {routed: false, reason: 'vague_followup', decision,
+        detail: 'mensaje vago: se mantiene ' + current.assignment_area};
+    }
+
+    // Manual assignment only stops weak/generic routing. An explicit
+    // customer transfer, the bot naming another valid sector, or a
+    // clear specific topic/product of another active area reassigns
+    // over it (and clears the manual flag in the update below).
+    const strongOverride = Boolean(decision && confident && decision.area &&
+      areaKey(decision.area) !== areaKey(current.assignment_area) &&
+      (decision.explicit || decision.source === 'bot_reply' ||
+       decision.specific));
+    if (current.assignment_manual && !strongOverride) {
+      const pct = decision?.confidence
+        ? Math.round(decision.confidence * 100) + '%' : 'sin confianza';
+      const reason = 'Asignación manual se mantiene: ruteo débil/genérico' +
+        (decision?.area ? ' (' + decision.area + ' ' + pct + ')' : '') +
+        ' no reasigna' +
+        (decision?.rejected_reason ? ' · ' + decision.rejected_reason : '');
+      if (decision && current.assignment_reason !== reason) {
+        await queryFn(
+          `UPDATE conversations SET assignment_reason=$3,updated_at=now()
+            WHERE id=$1 AND company_id=$2 AND assignment_manual=true`,
+          [conversationId, companyId, reason]).catch(() => {});
+      }
+      return {routed: false, reason: 'manual', decision, detail: reason};
+    }
+
+    // A generic follow-up («¿precio?») must not pull a chat away from
+    // the specific area already attending it.
+    if (confident && decision.source === 'keywords' && decision.generic &&
+        !decision.specific && current.assignee_id &&
+        current.assignment_area &&
+        areaKey(current.assignment_area) !== areaKey(decision.area) &&
+        canonicalActiveArea(current.assignment_area, routing.rules)) {
+      return {routed: false, reason: 'generic_followup', decision,
+        detail: 'seguimiento genérico: se mantiene ' +
+          current.assignment_area};
+    }
 
     if (!routing.enabled) {
       // Diagnosis must not vanish: the bot may calculate 92% while CRM
@@ -777,7 +1178,9 @@ export async function routeConversationByArea(
         ? 'Área ' + decision.area + ' · ' + pct + ' · ' + decision.detail
         : decision.matched.length
           ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
-          : 'Área ' + decision.area + ' · señal del bot') + rejectedNote;
+          : 'Área ' + decision.area + ' · señal del bot') + rejectedNote +
+      (strongOverride && current.assignment_manual
+        ? ' · reasigna sobre asignación manual por pedido/tema claro' : '');
     if (!agent) {
       // Only when the company has no active agent/owner/manager at all.
       const clear = ['round_robin', 'area', 'area_fallback', 'area_unassigned',
@@ -807,10 +1210,12 @@ export async function routeConversationByArea(
       `UPDATE conversations
           SET assignee_id=$3,assignment_area=$4,assignment_source=$7,
               assignment_reason=$5,assignment_confidence=$6,
+              assignment_manual=false,
               assignment_updated_at=now(),updated_at=now()
-        WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+        WHERE id=$1 AND company_id=$2
+          AND (assignment_manual=false OR $8)`,
       [conversationId, companyId, agent.id, decision.area, reason,
-       decision.confidence, source]);
+       decision.confidence, source, strongOverride]);
     await queryFn(
       'UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
       [current.contact_id, agent.id, companyId]).catch(() => {});

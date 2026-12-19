@@ -174,9 +174,14 @@ function fakeDb({companyId = 'barao', conv: convExtra = {},
       const rows = state.rulesByCompany[args[0]] || [];
       return {rowCount: rows.length, rows};
     }
-    if (s.includes('SELECT area_name FROM public.crm_agent_area_rules')) {
+    if (s.includes('SELECT area_name,enabled FROM public.crm_agent_area_rules')) {
       const rows = (state.rulesByCompany[args[0]] || [])
-        .filter(r => r.enabled).map(r => ({area_name: r.area_name}));
+        .map(r => ({area_name: r.area_name, enabled: r.enabled}));
+      return {rowCount: rows.length, rows};
+    }
+    if (s.includes('SELECT agent_area,agent_secondary_areas FROM users')) {
+      const rows = state.users.filter(u => u.company_id === args[0] &&
+        u.role === 'agent' && u.is_active !== false);
       return {rowCount: rows.length, rows};
     }
     if (s.includes('INSERT INTO public.crm_agent_area_rules')) {

@@ -337,15 +337,15 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   // assign the responsible agent (or general queue). History import routes
   // once per conversation in batch after storing, below. Never blocks
   // ingestion and never overrides a manual assignment.
-  // Duplicate webhook deliveries also retry routing while unassigned:
-  // if the first delivery arrived before areas/agents were configured,
-  // a retry must assign instead of calculating and dropping the decision.
+  // Duplicate webhook deliveries re-route exactly like BuilderBot and
+  // Evolution duplicates: a retry carrying a new topic (product of
+  // another area, explicit transfer, human request) must reassign even
+  // when a responsible is already loaded, not only while unassigned.
   const aiOutbound = event.direction === 'outbound' &&
     ['bot', 'ai', 'followup'].includes(event.origin);
   let routing = null;
   if (touchNow) maybeSyncRoutingAreas(companyId, queryFn);
-  if (touchNow && (event.direction === 'inbound' || aiOutbound) &&
-      (stored || !identity.assignee_id)) {
+  if (touchNow && (event.direction === 'inbound' || aiOutbound)) {
     // The attending AI manages the assignment event end to end: inbound
     // classifies by its text; a bot reply's named sector (Bazar) is the
     // truth and mandates over generic inbound keywords.
