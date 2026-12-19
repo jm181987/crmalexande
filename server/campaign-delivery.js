@@ -9,10 +9,10 @@ const globalEmailAdmin=safe(async(req,res,next)=>{
  next();
 });
 export function registerCampaignDelivery(app,auth){
- app.put('/api/campaign-consents/:contactId',auth,manager,safe(async(req,res)=>{
+ app.put('/api/campaign-consents/:contactId',auth,safe(async(req,res)=>{
   const {channel='whatsapp',opted_in,source='manual'}=req.body||{};
   if(!channels.includes(channel)||typeof opted_in!=='boolean'||typeof source!=='string'||!source.trim()||source.length>100)return res.sendStatus(400);
-  const contact=await query('SELECT id FROM contacts WHERE id=$1 AND company_id=$2',[req.params.contactId,req.user.company_id]);
+  const contact=await query('SELECT id FROM contacts WHERE id=$1 AND company_id=$2'+(req.user.role==='agent'?' AND (owner_id=$3 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=contacts.id AND cv.company_id=contacts.company_id AND cv.assignee_id=$3))':''),req.user.role==='agent'?[req.params.contactId,req.user.company_id,req.user.id]:[req.params.contactId,req.user.company_id]);
   if(!contact.rowCount)return res.sendStatus(404);
   if(channel==='email'&&opted_in){
    const blocked=await query('SELECT 1 FROM crm_email_suppressions s JOIN contacts c ON c.company_id=s.company_id AND lower(c.email)=s.email WHERE c.company_id=$1 AND c.id=$2',[req.user.company_id,req.params.contactId]);
@@ -107,19 +107,19 @@ export function registerCampaignDelivery(app,auth){
    return res.status(500).json({error:'No se pudieron consultar los destinatarios del CRM. Revisá los logs del servidor.'});
   }
  }));
- app.get('/api/campaigns/:id/edit',auth,manager,safe(async(req,res)=>{
+ app.get('/api/campaigns/:id/edit',auth,safe(async(req,res)=>{
   const result=await query('SELECT id,name,channel,template_name,content,status FROM crm_campaigns WHERE id=$1 AND company_id=$2',[req.params.id,req.user.company_id]);
   if(!result.rowCount)return res.sendStatus(404);
   res.json(result.rows[0]);
  }));
- app.put('/api/campaigns/:id/edit',auth,manager,safe(async(req,res)=>{
+ app.put('/api/campaigns/:id/edit',auth,safe(async(req,res)=>{
   const {name,template_name,content}=req.body||{};
   if(typeof name!=='string'||!name.trim()||name.length>160||typeof template_name!=='string'||template_name.length>255||typeof content!=='string'||!content.trim()||content.length>10000)return res.status(400).json({error:'Revisá nombre, asunto y contenido (máximo 10000 caracteres).'});
   const result=await query("UPDATE crm_campaigns SET name=$3,template_name=$4,content=$5 WHERE id=$1 AND company_id=$2 AND status='draft' RETURNING id,name,status",[req.params.id,req.user.company_id,name.trim(),template_name.trim(),content]);
   if(!result.rowCount)return res.status(409).json({error:'Solo se pueden editar borradores. Para modificar una campaña preparada, duplicala como borrador.'});
   res.json(result.rows[0]);
  }));
- app.post('/api/campaigns/:id/duplicate',auth,manager,safe(async(req,res)=>{
+ app.post('/api/campaigns/:id/duplicate',auth,safe(async(req,res)=>{
   const result=await query(`INSERT INTO crm_campaigns(company_id,name,channel,template_name,content,status)
    SELECT company_id,left(name||' (copia)',160),channel,template_name,content,'draft'
    FROM crm_campaigns WHERE id=$1 AND company_id=$2
@@ -127,7 +127,7 @@ export function registerCampaignDelivery(app,auth){
   if(!result.rowCount)return res.sendStatus(404);
   res.status(201).json(result.rows[0]);
  }));
- app.get('/api/campaigns/:id/deliveries',auth,manager,safe(async(req,res)=>{
+ app.get('/api/campaigns/:id/deliveries',auth,safe(async(req,res)=>{
   const campaign=await query('SELECT id,name,status FROM crm_campaigns WHERE id=$1 AND company_id=$2',[req.params.id,req.user.company_id]);
   if(!campaign.rowCount)return res.sendStatus(404);
   const stats=await query('SELECT status,count(*)::int AS count FROM crm_campaign_deliveries WHERE campaign_id=$1 AND company_id=$2 GROUP BY status',[req.params.id,req.user.company_id]);
@@ -139,7 +139,7 @@ export function registerCampaignDelivery(app,auth){
     ORDER BY d.due_at DESC,d.id DESC LIMIT 200`,[req.params.id,req.user.company_id]);
   res.json({campaign:campaign.rows[0],counts:stats.rows,items:items.rows,limit:200,delivery_semantics:'sent means accepted by provider, not confirmed delivered'});
  }));
- const prepare=channel=>[auth,channel==='email'?globalEmailAdmin:manager,safe(async(req,res)=>{
+ const prepare=channel=>[auth,...(channel==='email'?[globalEmailAdmin]:[]),safe(async(req,res)=>{
   const {instance_name=null,scheduled_at,interval_seconds=180,tag=null,source=null,inactive_days=null,interest_tag=null,contact_ids=null,manual_email=null,manual_name=null}=req.body||{};
   if(manual_email!==null&&(channel!=='email'||typeof manual_email!=='string'||manual_email.length>254||! /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(manual_email.trim())||contact_ids!==null))return res.status(400).json({error:'Invalid manual email recipient'});
   if(contact_ids!==null&&(!Array.isArray(contact_ids)||!contact_ids.length||contact_ids.length>5000||contact_ids.some(id=>typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(id))||new Set(contact_ids).size!==contact_ids.length))return res.status(400).json({error:'Invalid selected contacts'});
@@ -237,7 +237,7 @@ export function registerCampaignDelivery(app,auth){
   for(let i=0;i<eligible.length;i++)await query('INSERT INTO crm_campaign_deliveries(company_id,campaign_id,contact_id,due_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[req.user.company_id,req.params.id,eligible[i].id,new Date(when.getTime()+i*interval_seconds*1000).toISOString()]);
   res.json({prepared:eligible.length,channel,automatic_dispatch:false,notice:'Queued, not sent. Worker disabled until explicitly configured.'});
  })];
- app.post('/api/quote-followups/prepare',auth,manager,safe(async(req,res)=>{
+ app.post('/api/quote-followups/prepare',auth,safe(async(req,res)=>{
   const {contact_id,messages,first_at}=req.body||{};
   let {instance_name}=req.body||{};
   if(!/^[0-9a-f-]{36}$/i.test(String(contact_id||''))||!Array.isArray(messages)||messages.length!==3||messages.some(m=>typeof m!=='string'||!m.trim()||m.length>1500))return res.sendStatus(400);
@@ -265,7 +265,7 @@ export function registerCampaignDelivery(app,auth){
 
 
  // Financial inputs are explicitly entered by a manager; never infer costs or margin.
- app.put('/api/campaigns/:id/financials',auth,manager,safe(async(req,res)=>{
+ app.put('/api/campaigns/:id/financials',auth,safe(async(req,res)=>{
   const {cost,margin_pct}=req.body||{};
   if(typeof cost!=='number'||!Number.isFinite(cost)||cost<0||cost>1000000000||
    typeof margin_pct!=='number'||!Number.isFinite(margin_pct)||margin_pct<0||margin_pct>100)
@@ -279,7 +279,7 @@ export function registerCampaignDelivery(app,auth){
  }));
 
  // Explicit opt-in recurrence. Only prepared campaigns can be scheduled; no auto-send unless worker is enabled.
- app.put('/api/campaigns/:id/recurrence',auth,manager,safe(async(req,res)=>{
+ app.put('/api/campaigns/:id/recurrence',auth,safe(async(req,res)=>{
   const {enabled=false,every_days=30,next_run_at=null,max_cycles=6}=req.body||{};
   if(typeof enabled!=='boolean'||(enabled&&(!Number.isInteger(every_days)||every_days<7||every_days>365||
    !Number.isInteger(max_cycles)||max_cycles<1||max_cycles>24)))return res.status(400).json({error:'Invalid recurrence'});
@@ -297,7 +297,7 @@ export function registerCampaignDelivery(app,auth){
   res.json({id:updated.rows[0].id,recurrence:updated.rows[0].filters.recurrence||{enabled:false}});
  }));
 
- app.post('/api/campaigns/:id/pause',auth,manager,safe(async(req,res)=>{
+ app.post('/api/campaigns/:id/pause',auth,safe(async(req,res)=>{
   const x=await query("UPDATE crm_campaigns SET status='paused' WHERE id=$1 AND company_id=$2 AND status='ready' RETURNING id,status",[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(409);res.json(x.rows[0]);
  }));
 }

@@ -71,7 +71,7 @@ export default function BuilderBotPanel({user,contacts=[],lang='pt'}){
  <button disabled={busy||!number} onClick={()=>run(async()=>{await api('/blacklist','POST',{number,intent:'add'});setStatus('Número bloqueado')})}>{L("Bloquear","Bloquear","Block")}</button>{' '}
  <button disabled={busy||!number} onClick={()=>run(async()=>{await api('/blacklist','POST',{number,intent:'remove'});setStatus('Número desbloqueado')})}>{L("Desbloquear","Desbloquear","Unblock")}</button>
  <hr style={{opacity:.18,margin:'12px 0'}}/><h3>{L("Eventos webhook","Eventos de webhook","Webhook events")}</h3><button disabled={busy} onClick={()=>run(async()=>setEvents(await api('/webhook-events')))}>{L("Ver últimos eventos","Ver últimos eventos","View latest events")}</button>
- <p>{events.length} eventos cargados</p><div style={{maxHeight:180,overflow:'auto'}}>{events.map(e=><div key={e.id}>{new Date(e.received_at).toLocaleString()} · {e.payload?.event||e.payload?.type||'Evento recibido'}</div>)}</div>
+ <p>{(Array.isArray(events)?events:[]).length} eventos cargados</p><div style={{maxHeight:180,overflow:'auto'}}>{(Array.isArray(events)?events:[]).map(e=><div key={e.id}>{new Date(e.received_at).toLocaleString()} · {e.payload?.event||e.payload?.type||'Evento recibido'}</div>)}</div>
  </>}
  {status&&<p role="status" style={{padding:12,borderRadius:8,border:'1px solid #8aa4c8',overflowWrap:'anywhere'}}>{status}</p>}
  </section>

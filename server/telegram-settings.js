@@ -2,12 +2,14 @@ import {query} from './db.js';
 
 export const TELEGRAM_EVENTS=['new_opportunity','security_access','new_contact'];
 const DEFAULT_EVENTS=['new_opportunity','security_access','new_contact'];
-const defaultChatId=()=>String(process.env.TELEGRAM_CHAT_ID||'-5468425894').trim();
+// No hardcoded destination: a company that never loaded its chat must
+// not send its alerts (contacts, opportunities) to another company's group.
+const defaultChatId=()=>String(process.env.TELEGRAM_CHAT_ID||'').trim();
 const validChatId=id=>/^-?\d{5,20}$/.test(id)&&id!=='0';
 const destination=pref=>String(pref.chat_id||defaultChatId()).trim();
 const token=()=>String(process.env.TELEGRAM_BOT_TOKEN||'').trim();
 const safe=(value,max=160)=>String(value??'').replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,max);
-const isMissingTable=e=>e?.code==='42P01';
+const isMissingTable=e=>e?.code==='42P01'||e?.code==='42703';
 async function preferences(companyId){
  try{
   const r=await query('SELECT enabled,events,chat_id FROM public.crm_telegram_settings WHERE company_id=$1',[companyId]);
