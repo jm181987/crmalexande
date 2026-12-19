@@ -1,4 +1,9 @@
 import {createHmac, timingSafeEqual, createHash} from 'node:crypto';
+import {createRequestCounter, routeTemplate} from './request-metrics.js';
+// Aggregated [req-count knj] log line per minute: CRM -> KNJ call volume
+// by route template, with 429s counted separately.
+const knjRequestCounter = createRequestCounter({label: 'req-count knj'});
+export const knjRequestSnapshot = () => knjRequestCounter.snapshot();
 // Optional KNJ administrative client. No network activity on import.
 const NUM=/^[1-9][0-9]{0,17}$/;
 const BASE = 'https://bots.knjpro.site/api/v1/admin';
@@ -71,6 +76,8 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
     } finally { release(); }
+    knjRequestCounter.record(method + ' ' + routeTemplate(path.split('?')[0]),
+      {rateLimited: response.status === 429});
     if (!response.ok) {
       const error = new Error('KNJ request failed: HTTP ' + response.status);
       error.status = response.status;

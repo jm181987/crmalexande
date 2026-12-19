@@ -134,7 +134,7 @@ function IntegrationsOverview({data,error,user}){
  const [botHealth,setBotHealth]=useState(null);
  const [operations,setOperations]=useState(null);
  const [updated,setUpdated]=useState(null);
- useEffect(()=>{let active=true;const load=async()=>{
+ useEffect(()=>{let active=true,firstLoad=true;const load=async()=>{if(document.hidden)return;
   const [instances,selection,ops]=await Promise.allSettled([api('/evolution/instances'),api('/whatsapp-provider'),user?.role!=='agent'?api('/campaigns/operations/status'):Promise.resolve(null)]);
   if(!active)return;
   if(selection.status==='fulfilled')setProvider(selection.value);else setProvider({error:true});
@@ -144,11 +144,11 @@ function IntegrationsOverview({data,error,user}){
    const results=await Promise.allSettled(rows.map(i=>api('/evolution/instances/'+i.id+'/status')));
    if(active)setWhatsapp({loading:false,total:rows.length,connected:results.filter(x=>x.status==='fulfilled'&&['open','connected'].includes(String(x.value.state).toLowerCase())).length,details:results.map((x,i)=>({name:rows[i].label||rows[i].name,state:x.status==='fulfilled'?String(x.value.state):'No disponible'}))});
   }else setWhatsapp({loading:false,total:0,connected:0,error:true});
-  if(selection.status==='fulfilled'&&selection.value.builderbot_configured&&user?.role==='owner'){
+  if(firstLoad&&selection.status==='fulfilled'&&selection.value.builderbot_configured&&user?.role==='owner'){
    try{await api('/builderbot/test','POST',{});if(active)setBotHealth('Conexión API verificada')}catch(e){if(active)setBotHealth('Error de conexión: '+e.message)}
   }else setBotHealth(null);
-  if(active)setUpdated(new Date().toLocaleTimeString());
- };load();const timer=setInterval(load,30000);return()=>{active=false;clearInterval(timer)}},[user?.role]);
+  firstLoad=false;if(active)setUpdated(new Date().toLocaleTimeString());
+ };load();const timer=setInterval(load,60000);return()=>{active=false;clearInterval(timer)}},[user?.role]);
  const evolution=whatsapp.loading?'Consultando…':whatsapp.error?'No se pudo verificar':whatsapp.total===0?'Sin instancias registradas':whatsapp.connected+' conectada(s) de '+whatsapp.total+' · '+(whatsapp.details||[]).map(x=>x.name+': '+x.state).join(' | ');
  const builderbot=provider?.error?'No se pudo verificar':!provider?'Consultando…':!provider.builderbot_configured?'Sin configurar':botHealth||'Credenciales registradas (conexión no verificada)';
  const active=provider?.provider==='builderbot'?'Sistema IA 2 · BuilderBot':provider?.provider==='evolution'?'Plataforma':'No disponible';

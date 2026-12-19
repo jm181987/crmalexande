@@ -29,6 +29,9 @@ import {startAutomationScheduler} from './automation-scheduler.js';
 import {queueAppointmentReminders,dispatchAppointmentReminders,queueInternalAppointmentReminders,dispatchInternalAppointmentReminders} from './appointment-reminders.js';
 import {timingSafeEqual,createHash} from 'node:crypto';
 import {isValidUserEmail} from './user-validation.js';
+import {createRequestCounter,routeTemplate} from './request-metrics.js';
+import {createRequestLimiter} from './request-limiter.js';
+import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
@@ -38,9 +41,12 @@ registerBuilderbotWebhook(app);
 registerKnjproWebhook(app);
 if(process.env.APP_ORIGIN)app.use(cors({origin:process.env.APP_ORIGIN,credentials:true}));
 // Per-process request budget: protects API and database without throttling static assets.
-const requestBuckets=new Map();
-const windowMs=60_000;
-const maxBuckets=20_000;
+// One aggregated [req-count] log line per minute (route templates only) so
+// request pressure per screen is measurable in production logs.
+const apiRequestCounter=createRequestCounter({label:'req-count api'});
+// Quota is per user session (hashed token; support-mode sessions hash
+// differently): one user/company cannot consume another's budget.
+const requestLimiter=createRequestLimiter({windowMs:60_000});
 app.use('/api',(req,res,next)=>{
  if(req.path.startsWith('/webhooks/')||req.path.startsWith('/sendgrid/'))return next();
  const ip=req.socket.remoteAddress||'unknown';
@@ -50,14 +56,11 @@ app.use('/api',(req,res,next)=>{
  const heavy=['/login','/register','/forgot-password','/reset-password'].some(route=>req.path===route||req.path.endsWith(route));
  const limit=heavy?12:req.method==='GET'?180:80;
  const key=(heavy?'auth:':req.method==='GET'?'read:':'write:')+identity;
- const now=Date.now();
- let bucket=requestBuckets.get(key);
- if(!bucket||now>=bucket.reset){bucket={count:0,reset:now+windowMs};requestBuckets.set(key,bucket);}
- bucket.count++;
+ const bucket=requestLimiter.check(key,limit);
+ apiRequestCounter.record(req.method+' '+routeTemplate(req.path),{rateLimited:!bucket.allowed});
  res.setHeader('X-RateLimit-Limit',String(limit));
- res.setHeader('X-RateLimit-Remaining',String(Math.max(0,limit-bucket.count)));
- if(bucket.count>limit){res.setHeader('Retry-After',String(Math.ceil((bucket.reset-now)/1000)));return res.status(429).json({error:'Too many requests. Please retry shortly.',code:'RATE_LIMITED',retry_after:Math.max(1,Math.ceil((bucket.reset-now)/1000))});}
- if(requestBuckets.size>maxBuckets){for(const [k,v] of requestBuckets){if(v.reset<=now)requestBuckets.delete(k);}if(requestBuckets.size>maxBuckets)requestBuckets.delete(requestBuckets.keys().next().value);}
+ res.setHeader('X-RateLimit-Remaining',String(bucket.remaining));
+ if(!bucket.allowed){res.setHeader('Retry-After',String(bucket.retryAfterSeconds));return res.status(429).json({error:'Too many requests. Please retry shortly.',code:'RATE_LIMITED',retry_after:bucket.retryAfterSeconds});}
  next();
 });
 const asyncRoute=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
@@ -835,8 +838,19 @@ app.patch('/api/opportunities/:id/stage',auth,asyncRoute(async(req,res)=>{
  const r=await query('UPDATE opportunities SET stage_id=$3,status=$4,lost_reason=$5,updated_at=now() WHERE id=$1 AND company_id=$2'+ownerSql(req.user,'owner_id',6)+' RETURNING *',args);
  if(!r.rowCount)return res.status(404).json({error:'Opportunity not found'});res.json(r.rows[0]);
 }));
-app.get('/api/conversations',auth,asyncRoute(async(req,res)=>{
- const r=await query('SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,(SELECT body FROM messages m WHERE m.conversation_id=v.id ORDER BY created_at DESC LIMIT 1) AS last_message FROM conversations v JOIN contacts c ON c.id=v.contact_id LEFT JOIN users u ON u.id=v.assignee_id WHERE v.company_id=$1'+ownerSql(req.user,'v.assignee_id')+' ORDER BY v.updated_at DESC LIMIT 200',p(req.user));res.json(r.rows);
+app.get('/api/conversations',auth,asyncRoute(async(req,res)=>{res.json(await conversationListRows(req.user,query));}));
+// Combined Conversaciones poll: one request per tick instead of separate
+// list/messages/agents timers. List/agents ride along only when asked (or
+// when new messages arrived, so previews/unread stay current).
+app.get('/api/conversations/updates',auth,asyncRoute(async(req,res)=>{
+ const selectedId=/^[0-9a-f-]{36}$/i.test(String(req.query.selected_id||''))?req.query.selected_id:null;
+ const afterId=/^[0-9a-f-]{36}$/i.test(String(req.query.after_id||''))?req.query.after_id:null;
+ const result=selectedId?await chatMessageRows(req.user,selectedId,afterId,query):null;
+ const messages=result?.rows||[];
+ const out={messages,cursor:messages.length?messages[messages.length-1].id:afterId};
+ if(req.query.include_list==='1'||result?.hasNew)out.conversations=await conversationListRows(req.user,query);
+ if(req.query.include_agents==='1')out.agents=await conversationAgentsRows(req.user,query);
+ res.json(out);
 }));
 // Inbox assignment: managers can assign any active agent in their company.
 // Opt-in Round Robin configuration, owner/manager only.
@@ -881,24 +895,10 @@ app.post('/api/conversations',auth,asyncRoute(async(req,res)=>{
  const r=await query('INSERT INTO conversations(company_id,contact_id,assignee_id,channel) VALUES($1,$2,$3,$4) RETURNING *',[req.user.company_id,req.body.contact_id,req.user.id,'internal']);res.status(201).json(r.rows[0]);
 }));
 app.get('/api/conversations/:id/messages',auth,asyncRoute(async(req,res)=>{
- const r=await query('SELECT m.*,u.name AS sender_name FROM messages m JOIN conversations v ON v.id=m.conversation_id LEFT JOIN users u ON u.id=m.sender_id WHERE v.id=$1 AND v.company_id=$2'+ownerSql(req.user,'v.assignee_id',3)+' ORDER BY m.created_at,m.id LIMIT 500',[req.params.id,req.user.company_id,...(agent(req.user)?[req.user.id]:[])]);
- // Duplicate webhook echoes may have distinct database IDs even though the
- // recipient received one message. Collapse only the conversation response;
- // retain every stored row for auditing and never touch message delivery.
- const visible=[],seenExternal=new Set(),lastByBody=new Map();
- for(const m of r.rows){
-  if(m.direction!=='inbound'&&m.direction!=='outbound'){visible.push(m);continue;}
-  const external=String(m.external_id||'').trim().replace(/^.*:/,'');
-  const externalKey=external?m.direction+'|'+external:null;
-  const contentKey=m.direction+'|'+String(m.body||'');
-  const time=new Date(m.created_at).getTime(),prior=lastByBody.get(contentKey);
-  if(externalKey&&seenExternal.has(externalKey))continue;
-  if(Number.isFinite(time)&&prior!==undefined&&time-prior<=2000&&time-prior>=0)continue;
-  visible.push(m);
-  if(externalKey)seenExternal.add(externalKey);
-  if(Number.isFinite(time))lastByBody.set(contentKey,time);
- }
- res.json(visible);
+ const afterId=/^[0-9a-f-]{36}$/i.test(String(req.query.after_id||''))?req.query.after_id:null;
+ const result=await chatMessageRows(req.user,req.params.id,afterId,query);
+ if(result===null)return res.json([]);
+ res.json(result.rows);
 }));
 app.post('/api/conversations/:id/messages',auth,asyncRoute(async(req,res)=>{
  const {body,direction='internal'}=req.body;

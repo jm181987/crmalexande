@@ -183,15 +183,18 @@ export async function ensureKnjproContactConversation(companyId, {phone, name, l
   const pushName = cleanKnjproName(name, normalized);
   // A previously unresolved LID contact merges into the real number once KNJ
   // resolves it; the LID itself is never stored as a phone number.
-  let contact = lidId ? await queryFn(
-    `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
-     WHERE company_id=$1 AND custom_fields->>'whatsapp_lid'=$2 ORDER BY created_at LIMIT 1`,
-    [companyId, lidId]) : {rowCount: 0, rows: []};
-  if (!contact.rowCount && normalized) contact = await queryFn(
+  // Phone identity wins when KNJ resolved the number: reusing the phone
+  // contact (and attaching the LID to it below) keeps one thread; the
+  // LID-only contact from earlier unresolved events is merged at read time.
+  let contact = normalized ? await queryFn(
     `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
      WHERE company_id=$1 AND regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($2::text[])
      ORDER BY created_at LIMIT 1`,
-    [companyId, knjproPhoneVariants(normalized)]);
+    [companyId, knjproPhoneVariants(normalized)]) : {rowCount: 0, rows: []};
+  if (!contact.rowCount && lidId) contact = await queryFn(
+    `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
+     WHERE company_id=$1 AND custom_fields->>'whatsapp_lid'=$2 ORDER BY created_at LIMIT 1`,
+    [companyId, lidId]);
   if (!contact.rowCount) {
     contact = await queryFn(
       `INSERT INTO contacts(company_id,name,phone,source,custom_fields)
@@ -251,7 +254,7 @@ export async function ensureKnjproContactConversation(companyId, {phone, name, l
 
 // Store one normalized KNJ event (inbound, bot outbound or status echo).
 // Idempotent by external_id='knjpro:{instance}:{message_id}'.
-export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true} = {}) {
+export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true, touchNow = false} = {}) {
   if (!event?.phone && !event?.lid) return {stored: false};
   const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
   if (!identity) return {stored: false};
@@ -274,10 +277,17 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   if (event.status) await storeKnjproStatus(event, queryFn);
   if (saved.rowCount) {
     const unread = countUnread && event.direction === 'inbound' ? 1 : 0;
+    // Live webhook events touch updated_at=now() so the thread stays at the
+    // top of the inbox list even if KNJ's created_at lags; history sync
+    // keeps the event time so old imports do not flood the top.
     await queryFn(
-      `UPDATE conversations SET unread_count=COALESCE(unread_count,0)+$2,
-         updated_at=GREATEST(updated_at,COALESCE($3::timestamptz,now())) WHERE id=$1`,
-      [identity.conversation_id, unread, event.created_at || null]);
+      touchNow
+        ? `UPDATE conversations SET unread_count=COALESCE(unread_count,0)+$2,
+             updated_at=now() WHERE id=$1`
+        : `UPDATE conversations SET unread_count=COALESCE(unread_count,0)+$2,
+             updated_at=GREATEST(updated_at,COALESCE($3::timestamptz,now())) WHERE id=$1`,
+      touchNow ? [identity.conversation_id, unread]
+               : [identity.conversation_id, unread, event.created_at || null]);
   }
   return {stored: Boolean(saved.rowCount), ...identity};
 }
@@ -331,7 +341,32 @@ async function writeLocalAiState(companyId, phone, paused, remoteApplied, userId
   }
 }
 
-export async function getKnjproAiState(companyId, phone, {queryFn = query, client = null, cfg = null} = {}) {
+// Selecting conversations used to call KNJ GET .../ai on every click, with
+// no cache and no dedupe across tabs. Cache 30 s per company+phone and
+// share one in-flight call; writes invalidate immediately.
+export const KNJ_AI_STATE_CACHE_TTL_MS = 30000;
+const aiStateCache = new Map();
+export function invalidateKnjproAiState(companyId, phone) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (normalized) aiStateCache.delete(companyId + ':' + normalized);
+}
+export async function getKnjproAiState(companyId, phone, deps = {}) {
+  const normalizedPhone = normalizeKnjproPhone(phone);
+  // Injected clients (tests) bypass the cache for determinism.
+  if ((!deps.client || deps.useCache) && normalizedPhone) {
+    const cacheKey = companyId + ':' + normalizedPhone;
+    const hit = aiStateCache.get(cacheKey);
+    if (hit?.pending) return hit.pending;
+    if (hit && Date.now() - hit.at < KNJ_AI_STATE_CACHE_TTL_MS) return hit.value;
+    const pending = getKnjproAiStateUncached(companyId, phone, deps)
+      .then(value => { aiStateCache.set(cacheKey, {at: Date.now(), value}); return value; })
+      .catch(e => { aiStateCache.delete(cacheKey); throw e; });
+    aiStateCache.set(cacheKey, {at: Date.now(), pending});
+    return pending;
+  }
+  return getKnjproAiStateUncached(companyId, phone, deps);
+}
+async function getKnjproAiStateUncached(companyId, phone, {queryFn = query, client = null, cfg = null} = {}) {
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) return {paused: null, remote_applied: false, error: 'invalid_phone'};
   const local = await readLocalAiState(companyId, normalized, queryFn);
@@ -354,6 +389,7 @@ export async function getKnjproAiState(companyId, phone, {queryFn = query, clien
 
 export async function setKnjproAiPaused(companyId, phone, paused, userId,
   {queryFn = query, client = null, cfg = null} = {}) {
+  invalidateKnjproAiState(companyId, phone);
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) throw Object.assign(new Error('invalid_phone'), {status: 400});
   const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
@@ -417,6 +453,7 @@ export async function ensureKnjproAiPausedForHuman(companyId, phone, userId, dep
 
 // Record the pause KNJ applied atomically via pause_ai:true on a human send.
 export async function markKnjproAiPausedLocal(companyId, phone, userId, queryFn = query) {
+  invalidateKnjproAiState(companyId, phone);
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) return {paused: null, remote_applied: false};
   const saved = await writeLocalAiState(companyId, normalized, true, true, userId, queryFn);
@@ -431,9 +468,9 @@ export async function markKnjproAiPausedLocal(companyId, phone, userId, queryFn 
 // the panel button plus several open tabs used to fan out up to 50 KNJ
 // conversation calls each and trip both rate limiters.
 const historySyncState = new Map();
-export const KNJ_HISTORY_SYNC_MIN_INTERVAL_MS = 60000;
+export const KNJ_HISTORY_SYNC_MIN_INTERVAL_MS = 5 * 60000;
 export async function syncKnjproHistory(companyId, {queryFn = query, client = null, cfg = null,
-  maxConversations = 50, messagesPerConversation = 100, now = Date.now()} = {}) {
+  maxConversations = 30, messagesPerConversation = 50, now = Date.now()} = {}) {
   const state = historySyncState.get(companyId);
   if (state?.pending) return state.pending;
   if (state && now - state.startedAt < KNJ_HISTORY_SYNC_MIN_INTERVAL_MS) {
@@ -493,7 +530,7 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
 }
 
 const syncThrottle = new Map();
-export const KNJ_CONVERSATION_SYNC_MIN_INTERVAL_MS = 60000;
+export const KNJ_CONVERSATION_SYNC_MIN_INTERVAL_MS = 5 * 60000;
 export async function syncKnjproConversation(companyId, phone, deps = {}) {
   const normalized = normalizeKnjproPhone(phone);
   if (!normalized) return {stored: 0, skipped: 'invalid_phone'};
@@ -509,7 +546,7 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
     const ready = deps.cfg && deps.client ? deps : await readyClient(companyId);
     let history;
     try {
-      history = await ready.client.listConversationMessages(ready.cfg.instance_id, normalized, {limit: 100});
+      history = await ready.client.listConversationMessages(ready.cfg.instance_id, normalized, {limit: 30});
     } catch (e) {
       // Opening a conversation must never fail (or toast) because KNJ is
       // rate-limiting history reads; webhooks keep the thread current.
@@ -537,15 +574,22 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
 
 // --- Inbound webhook ---------------------------------------------------------
 
-async function configByInstance(instanceId) {
+// Resolve the owning company for a KNJ instance. Fail closed if the same
+// instance_id were ever configured by two companies: delivering a webhook
+// to the wrong tenant is worse than dropping it.
+export async function configByInstance(instanceId, queryFn = query) {
   const attempts = [
     'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true',
     'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true'
   ];
   for (const sql of attempts) {
     try {
-      const r = await query(sql, [instanceId]);
-      if (r.rowCount) return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+      const r = await queryFn(sql, [instanceId]);
+      if (r.rowCount) {
+        const companies = new Set(r.rows.map(row => String(row.company_id)));
+        if (companies.size > 1) return null;
+        return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+      }
       break;
     } catch (e) {
       if (e?.code === '42P01') return null;
@@ -590,7 +634,7 @@ export function registerKnjproWebhook(app) {
         }
         return res.status(202).json({received: true, updated});
       }
-      const result = await storeKnjproEvent(cfg.company_id, event);
+      const result = await storeKnjproEvent(cfg.company_id, event, {touchNow: true});
       return res.status(202).json({received: true, synced: result.stored});
     } catch (e) {
       console.error('[KNJ webhook] failed', {code: e?.code, message: String(e?.message || e).slice(0, 140)});
