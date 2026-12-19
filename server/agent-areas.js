@@ -331,12 +331,28 @@ export function validateAgentAreaConfig(body) {
   }
   const agentsIn = Array.isArray(body.agents) ? body.agents : [];
   if (agentsIn.length > 200) return {error: 'Too many agents'};
-  const agents = agentsIn.filter(a => a && typeof a.id === 'string').map(a => ({
-    id: a.id,
-    area: cleanAreaName(a.area ?? a.agent_area),
-    secondary_areas: cleanAreaList(a.secondary_areas ?? a.agent_secondary_areas)
-      .filter(name => areaKey(name) !== areaKey(a.area ?? a.agent_area))
-  }));
+  // Agent areas must be one of this company's areas (the rules above):
+  // normalize casing/accents to the registered name and reject free text
+  // that matches no existing area, so a typo can never orphan an agent.
+  const canonical = new Map(rules.map(r => [areaKey(r.area), r.area]));
+  const resolve = value => {
+    const name = cleanAreaName(value);
+    if (!name) return {area: null};
+    const match = canonical.get(areaKey(name));
+    return match ? {area: match} : {error: name};
+  };
+  const agents = [];
+  for (const a of agentsIn.filter(x => x && typeof x.id === 'string')) {
+    const primary = resolve(a.area ?? a.agent_area);
+    if (primary.error) return {error: 'Area not registered for this company: ' + primary.error};
+    const secondary = [];
+    for (const name of cleanAreaList(a.secondary_areas ?? a.agent_secondary_areas)) {
+      const r = resolve(name);
+      if (r.error) return {error: 'Area not registered for this company: ' + r.error};
+      if (r.area && areaKey(r.area) !== areaKey(primary.area)) secondary.push(r.area);
+    }
+    agents.push({id: a.id, area: primary.area, secondary_areas: secondary});
+  }
   return {enabled, min_confidence: min, rules, agents};
 }
 

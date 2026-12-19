@@ -213,7 +213,7 @@ test('config save cannot stamp areas on another company agent', async () => {
   const {state, queryFn} = fakeDb();
   const config = validateAgentAreaConfig({enabled: true, min_confidence: 0.65,
     rules: DEFAULT_AREA_RULES,
-    agents: [{id: 'b-ventas', area: 'Hackeada', secondary_areas: []},
+    agents: [{id: 'b-ventas', area: 'Cobranzas', secondary_areas: []},
              {id: 'a-ventas', area: 'Ventas', secondary_areas: 'Soporte'}]});
   assert.equal(config.error, undefined);
   await saveAgentAreaConfig('co-a', config, queryFn);
@@ -229,4 +229,25 @@ test('KNJ webhook routing signal is normalized', () => {
     message: {id: 'm1', from: '59894920949', body: 'hola',
       routing: {area: 'Soporte', confidence: 0.91}}});
   assert.deepEqual(event.routing, {area: 'Soporte', confidence: 0.91});
+});
+
+test('agent areas must match a registered company area, normalized', () => {
+  const ok = validateAgentAreaConfig({enabled: true, min_confidence: 0.65,
+    rules: [{area: 'Ventas', keywords: ['precio']},
+            {area: 'Soporte Técnico', keywords: ['error']}],
+    agents: [{id: 'a1', area: ' ventas ', secondary_areas: ['soporte tecnico', 'VENTAS']},
+             {id: 'a2', area: '', secondary_areas: []}]});
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.agents[0].area, 'Ventas');
+  assert.deepEqual(ok.agents[0].secondary_areas, ['Soporte Técnico']);
+  assert.equal(ok.agents[1].area, null);
+  const badPrimary = validateAgentAreaConfig({rules: DEFAULT_AREA_RULES,
+    agents: [{id: 'a1', area: 'Venta', secondary_areas: []}]});
+  assert.match(badPrimary.error, /not registered/);
+  const badSecondary = validateAgentAreaConfig({rules: DEFAULT_AREA_RULES,
+    agents: [{id: 'a1', area: 'Ventas', secondary_areas: ['Otra']}]});
+  assert.match(badSecondary.error, /not registered/);
+  const noRules = validateAgentAreaConfig({rules: [],
+    agents: [{id: 'a1', area: 'Ventas', secondary_areas: []}]});
+  assert.match(noRules.error, /not registered/);
 });
