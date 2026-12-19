@@ -1,4 +1,5 @@
 import {query} from './db.js';
+import {automationEngineStatus} from './engine-status.js';
 // Internal tasks only: no customer messages are sent by automation.
 //
 // Live bug: «Seguimiento por falta de respuesta» returned Internal server
@@ -92,7 +93,8 @@ export async function getFollowupSettings(companyId, queryFn = query) {
   try {
     const r = await queryFn(settingsSql, [companyId]);
     return {enabled: r.rows[0]?.enabled === true,
-      days: Number(r.rows[0]?.config?.days) || 3};
+      days: Number(r.rows[0]?.config?.days) || 3,
+      engine: automationEngineStatus()};
   } catch (e) {
     if (!isMissingSchema(e)) throw e;
   }
@@ -100,14 +102,15 @@ export async function getFollowupSettings(companyId, queryFn = query) {
     try {
       const r = await queryFn(settingsSql, [companyId]);
       return {enabled: r.rows[0]?.enabled === true,
-        days: Number(r.rows[0]?.config?.days) || 3};
+        days: Number(r.rows[0]?.config?.days) || 3,
+        engine: automationEngineStatus()};
     } catch (e) {
       if (!isMissingSchema(e)) throw e;
     }
   }
   // Degrade, never 500: panel shows defaults and the exact remedy.
   return {enabled: false, days: 3, schema_missing: true,
-    error: FOLLOWUP_SQL_HINT};
+    error: FOLLOWUP_SQL_HINT, engine: automationEngineStatus()};
 }
 
 export async function saveFollowupSettings(companyId, {days, enabled},
@@ -125,7 +128,7 @@ export async function saveFollowupSettings(companyId, {days, enabled},
         "INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config,enabled) VALUES($1,'Seguimiento de oportunidades sin respuesta','opportunity_no_reply','create_task',jsonb_build_object('days',$2),$3)",
         [companyId, days, enabled]);
     }
-    return {enabled, days};
+    return {enabled, days, engine: automationEngineStatus()};
   };
   try {
     return await attempt();
