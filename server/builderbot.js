@@ -1,6 +1,6 @@
 import {createCipheriv,createDecipheriv,createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {query} from './db.js';
-import {routeInboundByArea} from './agent-areas.js';
+import {routeInboundByArea, extractRoutingSignal} from './agent-areas.js';
 import {knjproMessagingStatus,knjproCompanyConfig,knjproMessagingReady} from './knjpro-messaging.js';
 import {createKnjproClient,knjproInstanceState} from './knjpro.js';
 const base='https://app.builderbot.cloud/api/v2/';
@@ -251,14 +251,15 @@ function normalizeWebhookMessage(payload,eventHash){
  const id=typeof rawId==='string'&&rawId.length>=3&&rawId.length<=250?rawId:eventHash;
  const direction=outgoing?'outbound':'inbound';
  const name=String(item.pushName||item.name||item.contact?.name||item.sender?.name||phone).slice(0,200);
- return {phone,body,id,direction,name};
+ const routing=extractRoutingSignal(item,payload,data);
+ return {phone,body,id,direction,name,routing};
 }
 async function syncWebhookMessage(companyId,botId,payload,eventHash){
  const event=normalizeWebhookMessage(payload,eventHash);
  if(!event)return false;
  const external='sistema-ia2:'+botId+':'+event.id;
- const existing=await query('SELECT id FROM messages WHERE external_id=$1',[external]);
- if(existing.rowCount)return false;
+ const existing=await query('SELECT m.id,m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.external_id=$1 AND c.company_id=$2',[external,companyId]);
+ if(existing.rowCount){await routeInboundByArea({companyId,conversationId:existing.rows[0].conversation_id,text:event.direction==='inbound'?event.body:'',signal:event.routing||null},query);return false}
  let contact=await query('SELECT id FROM contacts WHERE company_id=$1 AND phone=$2 LIMIT 1',[companyId,event.phone]);
  if(!contact.rowCount)contact=await query("INSERT INTO contacts(company_id,name,phone,source) VALUES($1,$2,$3,'whatsapp') RETURNING id",[companyId,event.name,event.phone]);
  let conversation=await query("SELECT id FROM conversations WHERE company_id=$1 AND channel='whatsapp' AND (external_id=$2 OR contact_id=$3) LIMIT 1",[companyId,event.phone,contact.rows[0].id]);
@@ -277,8 +278,12 @@ async function syncWebhookMessage(companyId,botId,payload,eventHash){
  }
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[conversation.rows[0].id,event.direction,messageBody,external]);
  if(saved.rowCount){
-  if(event.direction==='inbound'){await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);await routeInboundByArea({companyId,conversationId:conversation.rows[0].id,text:event.body},query)}
+  if(event.direction==='inbound')await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
   else await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
+  // The AI that attends (Sistema IA 2/BuilderBot) manages the assignment
+  // event too: its outbound reply classifies by stored inbound context +
+  // routing signal, never by the bot text. >=65% assigns, else queue.
+  await routeInboundByArea({companyId,conversationId:conversation.rows[0].id,text:event.direction==='inbound'?event.body:'',signal:event.routing||null},query);
  }
  return Boolean(saved.rowCount);
 }

@@ -326,10 +326,16 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   // Duplicate webhook deliveries also retry routing while unassigned:
   // if the first delivery arrived before areas/agents were configured,
   // a retry must assign instead of calculating and dropping the decision.
-  if (touchNow && event.direction === 'inbound' &&
+  const aiOutbound = event.direction === 'outbound' &&
+    ['bot', 'ai', 'followup'].includes(event.origin);
+  if (touchNow && (event.direction === 'inbound' || aiOutbound) &&
       (stored || !identity.assignee_id)) {
+    // The attending AI manages the assignment event end to end: inbound
+    // classifies by its text; a bot reply classifies by stored inbound
+    // context + routing signal, never by the bot text.
     await routeInboundByArea({companyId, conversationId: identity.conversation_id,
-      text: event.body, signal: event.routing || null}, queryFn);
+      text: event.direction === 'inbound' ? event.body : '',
+      signal: event.routing || null}, queryFn);
   }
   return {stored, ...identity};
 }
@@ -700,7 +706,7 @@ export function registerKnjproWebhook(app) {
         // enough identity/body, then apply the status.
         let updated = await storeKnjproStatus(event);
         if (!updated && (event.phone || event.lid) && event.body && !/^\[WhatsApp /.test(event.body)) {
-          const result = await storeKnjproEvent(cfg.company_id, event, {countUnread: false});
+          const result = await storeKnjproEvent(cfg.company_id, event, {countUnread: false, touchNow: true});
           updated = result.stored || await storeKnjproStatus(event);
         }
         return res.status(202).json({received: true, updated});

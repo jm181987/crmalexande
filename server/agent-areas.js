@@ -69,6 +69,26 @@ export function cleanKeywords(value) {
   return out;
 }
 
+// Extract an AI routing signal from any provider payload shape
+// (KNJ routing:{area,confidence}, BuilderBot area/department/intent...).
+// The AI that attends manages the event: sector + percentage travel with
+// the message so the CRM can assign at >=65% or queue with a reason.
+export function extractRoutingSignal(...sources) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    const r = src.routing && typeof src.routing === 'object' ? src.routing : src;
+    const area = cleanAreaName(r.area ?? r.department ?? r.sector ?? r.intent_area ??
+      (typeof r.intent === 'string' && r.intent.length <= 60 ? r.intent : null));
+    if (!area) continue;
+    const rawConf = r.confidence ?? r.routing_confidence ?? r.intent_confidence ??
+      r.percentage ?? r.percent ?? r.score;
+    const confidence = rawConf === null || rawConf === undefined || rawConf === ''
+      ? null : Number(rawConf);
+    return {area, confidence: Number.isFinite(confidence) ? confidence : null};
+  }
+  return null;
+}
+
 // Pure classifier. rules: [{area, keywords, enabled, priority}].
 // signal: optional bot hint {area, confidence} (KNJ webhook metadata).
 // Returns {area, confidence, matched, source} or null when nothing matches.
@@ -108,7 +128,8 @@ export function classifyConversation({text = '', rules = [], signal = null} = {}
 
   const signalArea = cleanAreaName(signal?.area);
   if (signalArea) {
-    const raw = Number(signal?.confidence);
+    const raw = signal?.confidence === null || signal?.confidence === undefined ||
+      signal?.confidence === '' ? NaN : Number(signal.confidence);
     const signalConfidence = Number.isFinite(raw)
       ? Math.min(0.99, Math.max(0, raw > 1 ? raw / 100 : raw)) : 0.8;
     if (!best || areaKey(best.area) === areaKey(signalArea)) {

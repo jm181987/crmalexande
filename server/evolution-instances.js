@@ -198,7 +198,8 @@ export function registerEvolutionInstances(app,auth){
  // Keep LID-only chats instead of silently dropping them. A LID is NOT a telephone number.
  const phone=phoneJid?phoneJid.split('@')[0]:'lid:'+lidJid.split('@')[0];
  const external=inst.name+':'+key.id;
- if((await query('SELECT id FROM messages WHERE external_id=$1',[external])).rowCount)continue;
+ const dup=await query('SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.external_id=$1 AND c.company_id=$2',[external,inst.company_id]);
+ if(dup.rowCount){const dupBody=item.message?.conversation||item.message?.extendedTextMessage?.text||'';await routeInboundByArea({companyId:inst.company_id,conversationId:dup.rows[0].conversation_id,text:key.fromMe===true?'':String(dupBody)},query);continue}
  let c=await query('SELECT id FROM contacts WHERE company_id=$1 AND phone=$2 LIMIT 1',[inst.company_id,phone]);
  if(!c.rowCount)c=await query("INSERT INTO contacts(company_id,name,phone,source) VALUES($1,$2,$3,'whatsapp') RETURNING id",[inst.company_id,String(item.pushName||phone).slice(0,200),phone]);
  let conv=await query("SELECT id FROM conversations WHERE company_id=$1 AND channel='whatsapp' AND external_id=$2 LIMIT 1",[inst.company_id,inst.name+':'+phone]);
@@ -246,7 +247,7 @@ export function registerEvolutionInstances(app,auth){
  }
  const direction=key.fromMe===true?'outbound':'inbound';
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[conv.rows[0].id,direction,mediaMarker?((mediaCaption?mediaCaption+'\n':'')+mediaMarker):String(body).slice(0,10000),external]);
- if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});if(direction==='inbound')await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:String(body)},query)}
+ if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:direction==='inbound'?String(body):''},query)}
  }res.sendStatus(200);
  }));
  const mediaTypes={'application/pdf':'document','image/jpeg':'image','image/png':'image','image/webp':'image','audio/mpeg':'audio','audio/ogg':'audio','audio/mp4':'audio','audio/webm':'audio','video/mp4':'video'};
