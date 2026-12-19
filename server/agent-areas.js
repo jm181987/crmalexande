@@ -24,7 +24,13 @@
 // persona» assigns a human and pauses the AI. Manual assignment
 // (assignment_manual) only stops weak/generic routing, with the reason
 // recorded; an explicit request or a clear product of another active
-// area reassigns over it. Everything is scoped by company_id and the
+// area reassigns over it. Client-facing text is guarded the same way:
+// validateOutboundAreaTransfer/guardOutboundBotText sanitize or block
+// any bot/AI derivation naming an area that is not active/created for
+// this company before the CRM sends it (derivation notice on KNJ,
+// BuilderBot and Evolution alike, AI drafts), and a derivation notice
+// naming agent+area only goes out for a valid area with a real
+// responsible. Everything is scoped by company_id and the
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
 // in the CRM Zarko database.
 
@@ -237,7 +243,8 @@ const BOT_AREA_STOP = new Set(('para que te se con por donde cuando como quien '
   'a al el la los las un una unos unas de del en y e o u su tu mi es son va ' +
   'van pueda puede pueden ayudarte atenderte atender atendera atenderan ' +
   'pra com pelo pela pelos pelas do da dos das em no na nos nas ao aos ' +
-  'the to for you your will can and or of in on').split(' '));
+  'the to for you your will can and or of in on paso passo buscar retirar ' +
+  'recoger recogerlo buscarlo retirarlo encargara encarga cargo').split(' '));
 
 // The sector the attending bot names in its own reply mandates over
 // generic inbound keywords ONLY when it is an active area the user
@@ -308,39 +315,114 @@ function scanRegisteredArea(raw, registered) {
   return best ? best.name : null;
 }
 
+// Known sector vocabulary (lexicon + generic areas): a transfer claim
+// naming one of these that the user never created/active in this
+// company is a rejected attempt even in phrasings without sector/área
+// («Cosméticos se encargará de tu consulta», «te derivo con Ana, de
+// Cosméticos»).
+const KNOWN_AREA_KEYS = new Set([...Object.keys(AREA_LEXICON),
+  ...GENERIC_AREA_KEYS]);
+const isKnownAreaName = name => {
+  const key = areaKey(name);
+  return KNOWN_AREA_KEYS.has(key) ||
+    normalizeAreaText(name).split(' ').some(t => KNOWN_AREA_KEYS.has(t));
+};
+// «pasar a buscarlo» is not a transfer: a destination that is plainly a
+// verb (and neither a registered nor a known sector name) is ignored.
+const looksLikeVerb = word => {
+  const w = normalizeAreaText(word);
+  return !isKnownAreaName(word) &&
+    /(ar|er|ir|ando|endo|iendo|ado|ada|ido|ida)$/.test(w) && w.length > 4;
+};
+// Known sector named after de/del/da/do in the reply, original casing.
+function knownAreaAfterDe(raw) {
+  const m = raw.match(/\b(?:de|del|da|do|das|dos)\s+([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*)?)/giu);
+  if (!m) return null;
+  for (const hit of m) {
+    const name = hit.replace(/^\S+\s+/, '').trim();
+    for (let n = 1; n <= name.split(/\s+/).length; n++) {
+      const part = name.split(/\s+/).slice(0, n).join(' ');
+      if (isKnownAreaName(part) &&
+          !BOT_AREA_STOP.has(normalizeAreaText(part))) return part;
+    }
+  }
+  return null;
+}
+
 function botNamedAreaCandidate(botText = '', rules = []) {
   const raw = String(botText || '').trim();
   if (!raw) return null;
   const registered = activeAreaNames(rules);
-  // 1) Explicit naming: sector/área/departamento/equipo/responsable de X,
-  //    derivo/transfiero/paso/encamino ... a/al/con X (es/pt/en).
+  const capture = String.raw`([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})`;
+  // 1) Explicit naming (es/pt/en), every common derivation phrasing:
+  //    sector/área/departamento/equipo/responsable/atención de X;
+  //    derivo/derivando/derivar/derivación, transfiero/transferir/
+  //    transferido/transferencia, paso/pasar/pasando, encamino,
+  //    conecto, redirijo ... a/al/para/con X («va a pasar a X»,
+  //    «queda derivado a X», «vou transferir você para X»);
+  //    X se encargará/te atenderá; te atenderá X.
   const explicit =
-    raw.match(/(?:sector|setor|area|área|departamento|department|equipo|equipe|team|responsable|responsável|responsavel)\s+(?:de|del|da|do|das|dos|of\s+)?\s*([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})/iu) ||
-    raw.match(/(?:derivo|derivando|transfiero|transfiro|transferindo|paso|passo|encamino|encaminho|transfer(?:ring)? you|connect(?:ing)? you)[^.!?\n]{0,40}?(?:\ba\b|\bal\b|\bpara\b|\bcon\b|\bcom\b|\bto\b|\bwith\b)\s+(?:el\s+|la\s+|los\s+|las\s+|o\s+|a\s+|os\s+|as\s+|the\s+)?([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*){0,2})/iu);
+    raw.match(new RegExp(String.raw`(?:sector|setor|area|área|departamento|department|equipo|equipe|team|responsable|responsável|responsavel|atención|atencion|atendimento)\s+(?:de|del|da|do|das|dos|of\s+)?\s*` + capture, 'iu')) ||
+    raw.match(new RegExp(String.raw`(?:deriv\p{L}*|transfier\p{L}*|transfir\p{L}*|transfer\p{L}*|paso|passo|pasar|passar|pasando|passando|pasarte|passarte|encamin\p{L}*|encaminh\p{L}*|conect\p{L}*|redirig\p{L}*|redirecion\p{L}*|transfer(?:ring)? you|connect(?:ing)? you)[^.!?\n]{0,40}?(?:\ba\b|\bal\b|\bpara\b|\bcon\b|\bcom\b|\bto\b|\bwith\b)\s+(?:el\s+|la\s+|los\s+|las\s+|o\s+|a\s+|os\s+|as\s+|the\s+|un\s+|una\s+|um\s+|uma\s+)?` + capture, 'iu')) ||
+    raw.match(new RegExp(String.raw`(?:te atenderá|te atendera|te atiende|vai te atender|atenderá|atendera)\s+(?:el\s+|la\s+|o\s+|a\s+)?` + capture, 'iu'));
   if (explicit) {
-    const words = explicit[1].trim().split(/\s+/);
-    const kept = [];
-    for (const word of words) {
-      if (BOT_AREA_STOP.has(normalizeAreaText(word))) break;
-      kept.push(word);
+    // Negated derivation («no te derivo a Cosméticos, te atiende
+    // Bazar») names no destination: only a registered area in the
+    // reply counts then.
+    const before = normalizeAreaText(raw.slice(0, explicit.index));
+    const negated = /\b(no|nunca|nao)\b[^.!?]{0,25}$/.test(before);
+    if (!negated) {
+      const words = explicit[1].trim().split(/\s+/);
+      const kept = [];
+      for (const word of words) {
+        if (BOT_AREA_STOP.has(normalizeAreaText(word))) break;
+        kept.push(word);
+      }
+      for (let n = kept.length; n >= 1; n--) {
+        const candidate = kept.slice(0, n).join(' ');
+        const match = registered.find(name => areaKey(name) === areaKey(candidate));
+        if (match) return {area: match, valid: true};
+      }
+      if (kept.length && !['sector','setor','area','departamento','equipo',
+          'equipe','responsable','atencion','atendimento'].includes(
+            normalizeAreaText(kept[0])) && !looksLikeVerb(kept[0])) {
+        // «Te derivo con Ana, de Bazar»: the explicit capture is the
+        // agent's name, not an area. Scan the registered areas in the
+        // whole reply first; «con Ana, de Cosméticos» rejects the
+        // known sector after de, not Ana. Only when neither is named
+        // is the captured word an unregistered/inactive attempt.
+        const scanned = scanRegisteredArea(raw, registered);
+        if (scanned) return {area: scanned, valid: true};
+        const known = isKnownAreaName(kept.join(' '))
+          ? null : knownAreaAfterDe(raw);
+        if (known && areaKey(known) !== areaKey(kept.join(' '))) {
+          return {area: cleanAreaName(known), valid: false};
+        }
+        return {area: cleanAreaName(kept.join(' ')), valid: false};
+      }
     }
-    for (let n = kept.length; n >= 1; n--) {
-      const candidate = kept.slice(0, n).join(' ');
+  }
+  // 2) «Cosméticos se encargará de tu consulta» / «Bazar te atiende»:
+  //    subject sector, only for registered or known sector names (a
+  //    person's name there is an agent, not an area attempt).
+  const subject = raw.match(
+    /(?:^|[.!?\n]\s*)([\p{L}][\p{L}\p{N}-]*(?:\s+[\p{L}][\p{L}\p{N}-]*)?)\s+(?:se encargará|se encargara|se encarga|te atenderá|te atendera|te atiende|queda a cargo|vai te atender|ficará responsável|ficara responsavel)(?=$|[^\p{L}\p{N}])/iu);
+  if (subject) {
+    const words = subject[1].trim().split(/\s+/)
+      .filter(w => !BOT_AREA_STOP.has(normalizeAreaText(w)));
+    for (let n = words.length; n >= 1; n--) {
+      const candidate = words.slice(words.length - n).join(' ');
       const match = registered.find(name => areaKey(name) === areaKey(candidate));
       if (match) return {area: match, valid: true};
     }
-    if (kept.length && !['sector','setor','area','departamento','equipo',
-        'equipe','responsable'].includes(normalizeAreaText(kept[0]))) {
-      // «Te derivo con Ana, de Bazar»: the explicit capture is the
-      // agent's name, not an area. Scan the registered areas in the
-      // whole reply first; only when none is named is the captured
-      // word an unregistered/inactive area attempt.
-      const scanned = scanRegisteredArea(raw, registered);
-      if (scanned) return {area: scanned, valid: true};
-      return {area: cleanAreaName(kept.join(' ')), valid: false};
+    for (let n = 1; n <= words.length; n++) {
+      const candidate = words.slice(words.length - n).join(' ');
+      if (isKnownAreaName(candidate)) {
+        return {area: cleanAreaName(candidate), valid: false};
+      }
     }
   }
-  // 2) Any active company area named in the reply (last mention is
+  // 3) Any active company area named in the reply (last mention is
   //    the bot's final word on the sector).
   const scanned = scanRegisteredArea(raw, registered);
   return scanned ? {area: scanned, valid: true} : null;
@@ -357,6 +439,85 @@ export function extractBotNamedArea(botText = '', rules = []) {
 export function extractRejectedBotArea(botText = '', rules = []) {
   const candidate = botNamedAreaCandidate(botText, rules);
   return candidate && !candidate.valid ? candidate.area : null;
+}
+
+// --- Outbound client-text guard -------------------------------------------
+// Hard rule before the CRM sends any bot/AI text to the client: a
+// derivation («te derivo/paso/transfiero a X», «sector de X», pt/en
+// alike) may only name an area active and created by the user in
+// Configurar áreas / agent_area for THIS company. Naming any other
+// area (Cosméticos in Barão, where it was never created or is
+// inactive) is sanitized out of the text; when nothing but the
+// invalid derivation remains the text is blocked (text=null) and must
+// not be sent. Merely mentioning a product category («tenemos
+// cosméticos en oferta») is not a derivation and passes untouched,
+// and a derivation to a valid active area passes as written.
+export function validateOutboundAreaTransfer(text = '', rules = []) {
+  const raw = String(text ?? '');
+  const candidate = botNamedAreaCandidate(raw, rules);
+  if (!candidate) {
+    return {ok: true, valid: true, area: null, rejected_area: null,
+      rejected_reason: null, text: raw, sanitized_text: raw,
+      changed: false, blocked: false};
+  }
+  if (candidate.valid) {
+    return {ok: true, valid: true, area: candidate.area,
+      rejected_area: null, rejected_reason: null, text: raw,
+      sanitized_text: raw, changed: false, blocked: false};
+  }
+  const rejected_area = candidate.area;
+  const rejected_reason = rejectedAreaReason(rejected_area);
+  const mentionsRejected = part =>
+    (' ' + normalizeAreaText(part) + ' ')
+      .includes(' ' + normalizeAreaText(rejected_area) + ' ');
+  const dropsInvalid = part => {
+    const c = botNamedAreaCandidate(part, rules);
+    return Boolean(c && !c.valid);
+  };
+  // Drop the sentence(s) carrying the invalid derivation, keeping the
+  // rest of the reply; then, if that left nothing, drop only the
+  // offending clause(s) (and any fragment still naming the rejected
+  // area as destination, e.g. «, de Cosméticos,»).
+  let kept = raw.split(/(?<=[.!?…])\s+|\n+/)
+    .map(part => part.trim()).filter(Boolean)
+    .filter(part => !dropsInvalid(part));
+  let sanitized = kept.join(' ').trim();
+  if (!sanitized) {
+    kept = raw.split(/[,;]\s*/)
+      .map(part => part.trim()).filter(Boolean)
+      .filter(part => !dropsInvalid(part) && !mentionsRejected(part) &&
+        !/^(que|qui)\b/i.test(part.trim()));
+    sanitized = kept.join(', ').replace(/\s+([.!?…])/g, '$1').trim();
+    if (sanitized && !/[.!?…]$/.test(sanitized)) sanitized += '.';
+  }
+  // A lone fragment («¡Perfecto!») carries no information worth
+  // sending on its own; block instead of spamming the client.
+  if (sanitized &&
+      normalizeAreaText(sanitized).split(' ').filter(Boolean).length < 3) {
+    sanitized = '';
+  }
+  // Never leak a second invalid derivation hidden in what remains.
+  if (sanitized && dropsInvalid(sanitized)) sanitized = '';
+  return {ok: false, valid: false, area: null, rejected_area,
+    rejected_reason, text: sanitized || null,
+    sanitized_text: sanitized || null, changed: true,
+    blocked: !sanitized};
+}
+
+// Async guard for CRM bot/AI sends: loads ONLY this company's active
+// user-created areas (active rules + agent_area, inactive rule wins)
+// and validates the text against them. Fail-closed: if the areas
+// cannot be read, a derivation claim is sanitized/blocked rather than
+// naming an unverified area; non-derivation text still passes.
+export async function guardOutboundBotText(companyId, text, queryFn) {
+  try {
+    const directory = await readRoutingDirectory(companyId, queryFn);
+    const rules = directory.routing_areas.map(area => ({area, enabled: true}));
+    return validateOutboundAreaTransfer(text, rules);
+  } catch (error) {
+    return {...validateOutboundAreaTransfer(text, []),
+      guard_error: error?.code || error?.message || 'areas_unavailable'};
+  }
 }
 
 // Customer asks for a person (es/pt/en): «quiero hablar con una
@@ -649,7 +810,7 @@ export function botReplyNamesAgent(botText, agentName, area) {
 }
 
 const DERIVATION_INTENT =
-  /\b(derivo|derivando|transfiero|transfiro|transferindo|encamino|encaminho|sector|setor|area|departamento|responsable|responsavel|te paso|te passo|te conecto|continua tu atencion|continua seu atendimento|transfer(?:ring)? you|connect(?:ing)? you)\b/;
+  /\b(derivo|derivando|derivar|derivacion|transfiero|transfiro|transferindo|transferir|transferencia|encamino|encaminho|sector|setor|area|departamento|responsable|responsavel|te paso|te passo|pasar|passar|pasando|passando|te conecto|se encargara|continua tu atencion|continua seu atendimento|transfer(?:ring)? you|connect(?:ing)? you)\b/;
 
 export const botReplyDerives = botText =>
   DERIVATION_INTENT.test(normalizeAreaText(botText)) ||
@@ -711,7 +872,10 @@ export async function maybeSendDerivationNotice(
     if (!row) return {sent: false, reason: 'not_found'};
     // Never announce a transfer to an area that is not active/created
     // in this company (stale assignment from before the rule, or an
-    // area deactivated/deleted after assignment).
+    // area deactivated/deleted after assignment). Fail-closed: when
+    // the area tables cannot be read there are no verified active
+    // areas, so no derivation naming one is sent.
+    let validRules = [];
     try {
       const [valid, agentAreas] = await Promise.all([
         queryFn(`SELECT area_name,enabled FROM public.crm_agent_area_rules
@@ -719,18 +883,40 @@ export async function maybeSendDerivationNotice(
         queryFn(`SELECT agent_area,agent_secondary_areas FROM users
           WHERE company_id=$1 AND role='agent' AND is_active=true`,
           [companyId]).catch(() => ({rows: []}))]);
-      const validNames = mergeAreaRules(
+      validRules = mergeAreaRules(
         valid.rows.map(r => ({area: r.area_name, enabled: r.enabled})),
         agentAreas.rows);
-      const areaToCheck = row.assignment_area || routing?.area || null;
-      if (areaToCheck && !validNames.some(r =>
-          areaKey(r.area) === areaKey(areaToCheck))) {
-        return {sent: false, reason: 'area_not_registered',
-          rejected_area: areaToCheck,
-          rejected_reason: rejectedAreaReason(areaToCheck)};
-      }
     } catch (e) {
       if (!missingSchema(e)) throw e;
+      validRules = [];
+    }
+    const areaToCheck = row.assignment_area || routing?.area || null;
+    if (areaToCheck && !canonicalActiveArea(areaToCheck, validRules)) {
+      return {sent: false, reason: 'area_not_registered',
+        rejected_area: areaToCheck,
+        rejected_reason: rejectedAreaReason(areaToCheck)};
+    }
+    // The bot/AI reply itself named an area that does not exist or is
+    // inactive in this company (Cosméticos in Barão): the CRM never
+    // confirms that derivation to the client. The only follow-up
+    // allowed is a correction naming the real responsible + valid
+    // area when routing actually assigned one just now; a stale or
+    // manual assignment does not turn the invalid claim into a true
+    // derivation, and the chat stays in the general queue with the
+    // internal rejected reason recorded by routing.
+    const rejectedBotArea = extractRejectedBotArea(botText, validRules) ||
+      routing?.rejected_area || routing?.decision?.rejected_area || null;
+    if (rejectedBotArea) {
+      const correction = routing?.routed === true && routing.area &&
+        canonicalActiveArea(routing.area, validRules) &&
+        row.assignee_id &&
+        String(routing.agent_id) === String(row.assignee_id) &&
+        areaKey(areaToCheck) === areaKey(routing.area);
+      if (!correction) {
+        return {sent: false, reason: 'area_not_registered',
+          rejected_area: rejectedBotArea,
+          rejected_reason: rejectedAreaReason(rejectedBotArea)};
+      }
     }
     const agentName = row.assignee_name ||
       (routing?.routed && String(routing.agent_id) === String(row.assignee_id)
@@ -738,6 +924,14 @@ export async function maybeSendDerivationNotice(
     const area = row.assignment_area || routing?.area || null;
     const text = derivationMessage(agentName, area);
     if (!row.assignee_id || !text) return {sent: false, reason: 'no_agent'};
+    // Last check on the exact text about to reach the client: it may
+    // only derive to a valid active area of this company.
+    const outbound = validateOutboundAreaTransfer(text, validRules);
+    if (!outbound.ok) {
+      return {sent: false, reason: 'area_not_registered',
+        rejected_area: outbound.rejected_area,
+        rejected_reason: outbound.rejected_reason};
+    }
     const confidence = row.assignment_confidence ?? routing?.confidence;
     if (confidence === null || confidence === undefined ||
         Number(confidence) < AREA_MIN_CONFIDENCE) {
@@ -851,8 +1045,13 @@ async function assignHumanRequest({companyId, conversationId, current,
     agent = chooseFallbackResponsible(routing.agents);
     fallback = Boolean(agent);
   }
-  const finalArea = area || current.assignment_area ||
-    cleanAreaName(agent?.agent_area ?? agent?.area) || null;
+  // Only a valid active area of this company may be recorded/named:
+  // a stale assignment_area or agent_area (Cosméticos never created
+  // in Barão) never becomes the human-attention area.
+  const finalArea = area ||
+    canonicalActiveArea(current.assignment_area, routing.rules) ||
+    canonicalActiveArea(agent?.agent_area ?? agent?.area, routing.rules) ||
+    null;
   const reason = 'Atención humana pedida por el cliente' +
     (finalArea ? ' · ' + finalArea : '') +
     (agent ? ' · asignado a ' + (agent.name || 'responsable') : '') +
@@ -1042,7 +1241,11 @@ export async function routeConversationByArea(
       // Diagnosis must not vanish: the bot may calculate 92% while CRM
       // automatic assignment is off. Record area/confidence/reason on an
       // unassigned chat so owner/admin sees exactly why assignee is null.
-      if (!current.assignee_id || current.assignment_source === 'round_robin') {
+      if (!current.assignee_id || current.assignment_source === 'round_robin' ||
+          (decision?.rejected_area && !confident &&
+           !current.assignment_manual &&
+           ['area', 'area_fallback', 'area_unassigned']
+             .includes(current.assignment_source))) {
         const source = confident ? 'area_unassigned' : 'general_queue';
         const reason = confident
           ? decisionReason + ' · asignación automática desactivada'
@@ -1067,10 +1270,13 @@ export async function routeConversationByArea(
 
     if (!confident) {
       // No confident VALID area: general queue. A rejected bot attempt
-      // (unregistered/inactive area) is the visible reason. Only undo
-      // automatic picks: round-robin, or an automatic assignment to an
-      // area that is no longer active/registered in this company. An
-      // existing human-chosen owner is never silently removed, and a
+      // (unregistered/inactive area, e.g. Cosméticos in Barão) is the
+      // internal reason and undoes automatic picks (round-robin or
+      // area/area_fallback, valid area or not): the chat is not left
+      // assigned under a derivation that never happened, and no
+      // assignment event/modal names a responsible for it. An existing
+      // human-chosen owner is never silently removed (manual branch
+      // above records the rejected reason and keeps them), and a
       // previously routed conversation keeps its agent on vague
       // follow-ups while its area stays valid.
       const queueReason = decision?.rejected_reason
@@ -1083,8 +1289,12 @@ export async function routeConversationByArea(
         ['area', 'area_fallback'].includes(current.assignment_source) &&
         current.assignment_area &&
         !validKeys.has(areaKey(current.assignment_area));
+      const rejectedAutoAssignment = decision?.rejected_area &&
+        current.assignee_id && !current.assignment_manual &&
+        ['round_robin', 'area', 'area_fallback', 'area_unassigned']
+          .includes(current.assignment_source);
       if ((current.assignment_source === 'round_robin' && current.assignee_id) ||
-          staleInvalidArea) {
+          staleInvalidArea || rejectedAutoAssignment) {
         await queryFn(
           `UPDATE conversations
               SET assignee_id=NULL,assignment_area=NULL,
