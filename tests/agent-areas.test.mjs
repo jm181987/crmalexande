@@ -77,6 +77,16 @@ function fakeDb() {
       const conv = state.conversations.get(params[1] + ':' + params[0]);
       return {rowCount: conv ? 1 : 0, rows: conv ? [{...conv}] : []};
     }
+    if (s.includes('latest_body')) {
+      const rows = [...state.conversations.entries()]
+        .filter(([key, c]) => key.startsWith(params[0] + ':') && !c.assignee_id &&
+          !c.assignment_manual &&
+          [null, undefined, 'general_queue', 'area_unassigned'].includes(c.assignment_source))
+        .map(([, c]) => ({id: c.id, assignment_area: c.assignment_area,
+          assignment_confidence: c.assignment_confidence,
+          latest_body: c.latest_body || ''}));
+      return {rowCount: rows.length, rows};
+    }
     if (s.includes("direction='inbound'")) return {rowCount: 0, rows: []};
     if (s.includes('crm_agent_area_rules') && s.includes('SELECT')) {
       return {rowCount: state.rules[params[0]].length,
@@ -91,13 +101,22 @@ function fakeDb() {
     if (s.startsWith('UPDATE conversations')) {
       const conv = state.conversations.get(params[1] + ':' + params[0]);
       if (!conv || conv.assignment_manual) return {rowCount: 0, rows: []};
-      if (s.includes("assignment_source='general_queue'")) {
+      if (s.includes('assignment_source=$4')) {
+        conv.assignee_id = null; conv.assignment_area = params[2];
+        conv.assignment_source = params[3];
+        conv.assignment_reason = params[4];
+        conv.assignment_confidence = params[5];
+      } else if (s.includes("assignment_source='general_queue'")) {
         conv.assignee_id = null; conv.assignment_area = null;
         conv.assignment_source = 'general_queue';
+        conv.assignment_reason = params[2];
+        conv.assignment_confidence = params[3];
       } else if (s.includes("assignment_source='area_unassigned'")) {
         if (params[4]) conv.assignee_id = null;
         conv.assignment_area = params[2];
         conv.assignment_source = 'area_unassigned';
+        conv.assignment_reason = params[3];
+        conv.assignment_confidence = params[5];
       } else if (s.includes("assignment_source='area'")) {
         conv.assignee_id = params[2]; conv.assignment_area = params[3];
         conv.assignment_source = 'area';
@@ -271,4 +290,67 @@ test('TV signal creates Electrónicos area and assigns its responsible', async (
   assert.equal(c.assignee_id, 'a-electronicos');
   assert.ok(state.rules['co-a'].some(rule => rule.area === 'Electrónicos'),
     'area becomes selectable for the company');
+});
+
+
+test('threshold is exactly >=65% even if DB/client tried another value', async () => {
+  const {state, queryFn} = fakeDb();
+  state.settings['co-a'].min_confidence = 0.95;
+  assert.equal(validateAgentAreaConfig({enabled: true, min_confidence: 0.6,
+    rules: DEFAULT_AREA_RULES, agents: []}).min_confidence, 0.65);
+  const low = conv(state, 'co-a', 'conv-64');
+  const rl = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-64', text: 'consulta',
+    signal: {area: 'Electrónicos', confidence: 0.64}}, queryFn);
+  assert.equal(rl.reason, 'general_queue');
+  assert.equal(low.assignee_id, null);
+  assert.match(low.assignment_reason, /64% < 65%/);
+  state.users.push({id: 'a-electronicos', company_id: 'co-a',
+    name: 'Elena Electrónicos', role: 'agent', is_active: true,
+    agent_area: 'Electrónicos', agent_secondary_areas: []});
+  const exact = conv(state, 'co-a', 'conv-65');
+  const re = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-65', text: 'consulta',
+    signal: {area: 'Electrónicos', confidence: 0.65}}, queryFn);
+  assert.equal(re.routed, true);
+  assert.equal(exact.assignee_id, 'a-electronicos');
+});
+
+test('reproduction: 92% calculated but disabled/no agent records why, save assigns queued', async () => {
+  const {state, queryFn} = fakeDb();
+  state.settings['co-a'].enabled = false;
+  state.users.push({id: 'a-electronicos', company_id: 'co-a',
+    name: 'Elena Electrónicos', role: 'agent', is_active: true,
+    agent_area: null, agent_secondary_areas: []});
+  const c = conv(state, 'co-a', 'conv-tv-disabled',
+    {latest_body: 'Quiero consultar por una TV'});
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-tv-disabled', text: c.latest_body,
+    signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
+  assert.equal(r.reason, 'disabled');
+  assert.equal(c.assignee_id, null);
+  assert.equal(c.assignment_area, 'Electrónicos');
+  assert.equal(c.assignment_confidence, 0.92);
+  assert.match(c.assignment_reason, /asignación automática desactivada/);
+
+  const config = validateAgentAreaConfig({enabled: true, min_confidence: 0.85,
+    rules: DEFAULT_AREA_RULES,
+    agents: [{id: 'a-electronicos', area: 'Electrónicos', secondary_areas: []}]});
+  const saved = await saveAgentAreaConfig('co-a', config, queryFn);
+  assert.equal(saved.min_confidence, 0.65);
+  assert.equal(saved.routing.assigned, 1);
+  assert.equal(c.assignee_id, 'a-electronicos');
+  assert.equal(c.assignment_source, 'area');
+});
+
+test('92% with no area agent leaves visible area-queue reason', async () => {
+  const {state, queryFn} = fakeDb();
+  const c = conv(state, 'co-a', 'conv-tv-no-agent');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-tv-no-agent', text: 'una TV',
+    signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
+  assert.equal(r.reason, 'no_agent');
+  assert.equal(c.assignment_source, 'area_unassigned');
+  assert.equal(c.assignment_confidence, 0.92);
+  assert.match(c.assignment_reason, /sin agente activo con área Electrónicos cargada/);
 });

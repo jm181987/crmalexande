@@ -8,7 +8,7 @@ import {storeKnjproEvent, syncKnjproHistory} from '../server/knjpro-messaging.js
 // company filters in the real SQL.
 function fakeDb() {
   const state = {contacts: [], conversations: [], messages: [], events: [],
-    seq: 0, settingsQueries: 0,
+    seq: 0, settingsQueries: 0, enabled: true,
     users: [
       {id: 'a-ventas', company_id: 'co-a', name: 'Ana Ventas', role: 'agent',
        is_active: true, agent_area: 'Ventas', agent_secondary_areas: []},
@@ -22,7 +22,7 @@ function fakeDb() {
     const s = String(sql).replace(/\s+/g, ' ');
     if (s.includes('crm_agent_area_settings')) {
       state.settingsQueries++;
-      return {rowCount: 1, rows: [{enabled: true, min_confidence: 0.65}]};
+      return {rowCount: 1, rows: [{enabled: state.enabled, min_confidence: 0.95}]};
     }
     if (s.includes('crm_agent_area_rules')) {
       return {rowCount: DEFAULT_AREA_RULES.length, rows: DEFAULT_AREA_RULES};
@@ -91,15 +91,24 @@ function fakeDb() {
       const conv = state.conversations.find(c =>
         c.id === params[0] && c.company_id === params[1]);
       if (!conv || conv.assignment_manual) return {rowCount: 0, rows: []};
-      if (s.includes("assignment_source='general_queue'")) {
+      if (s.includes('assignment_source=$4')) {
+        conv.assignee_id = null;
+        conv.assignment_area = params[2];
+        conv.assignment_source = params[3];
+        conv.assignment_reason = params[4];
+        conv.assignment_confidence = params[5];
+      } else if (s.includes("assignment_source='general_queue'")) {
         if (s.includes('assignee_id=NULL')) conv.assignee_id = null;
         conv.assignment_area = null;
         conv.assignment_source = 'general_queue';
         conv.assignment_reason = params[2];
+        conv.assignment_confidence = params[3];
       } else if (s.includes("assignment_source='area_unassigned'")) {
         if (params[4]) conv.assignee_id = null;
         conv.assignment_area = params[2];
         conv.assignment_source = 'area_unassigned';
+        conv.assignment_reason = params[3];
+        conv.assignment_confidence = params[5];
       } else if (s.includes("assignment_source='area'")) {
         conv.assignee_id = params[2];
         conv.assignment_area = params[3];
@@ -119,9 +128,9 @@ function fakeDb() {
   return {state, queryFn};
 }
 
-const liveInbound = (id, body, from = '59894920949') =>
+const liveInbound = (id, body, from = '59894920949', routing = null) =>
   normalizeKnjproWebhook({event: 'message.received', instance_id: 4,
-    message: {id, from, pushName: 'Cliente', body}});
+    message: {id, from, pushName: 'Cliente', body, ...(routing ? {routing} : {})}});
 
 test('KNJ live inbound chat is assigned to the area agent, vague stays queued', async () => {
   const {state, queryFn} = fakeDb();
@@ -200,4 +209,25 @@ test('imported KNJ history chats get a responsible or general queue, batched', a
     {queryFn, client, cfg: {instance_id: '4'}, now: Date.now() + 30 * 60000});
   assert.equal(again.stored, 0);
   assert.equal(state.conversations[0].assignee_id, 'a-ventas');
+});
+
+
+test('duplicate KNJ webhook retries assignment while chat is unassigned', async () => {
+  const {state, queryFn} = fakeDb();
+  state.enabled = false;
+  const event = liveInbound('tv-92', 'Quiero una TV', '59894920949',
+    {area: 'Electrónicos', confidence: 0.92});
+  await storeKnjproEvent('co-a', event, {queryFn, touchNow: true});
+  const conv = state.conversations[0];
+  assert.equal(conv.assignee_id, null);
+  assert.equal(conv.assignment_source, 'area_unassigned');
+  assert.match(conv.assignment_reason, /desactivada/);
+  state.enabled = true;
+  state.users.push({id: 'a-electronicos', company_id: 'co-a',
+    name: 'Elena Electrónicos', role: 'agent', is_active: true,
+    agent_area: 'Electrónicos', agent_secondary_areas: []});
+  const duplicate = await storeKnjproEvent('co-a', event, {queryFn, touchNow: true});
+  assert.equal(duplicate.stored, false);
+  assert.equal(conv.assignee_id, 'a-electronicos');
+  assert.equal(conv.assignment_source, 'area');
 });
