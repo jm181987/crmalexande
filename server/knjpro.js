@@ -60,7 +60,7 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
   if (typeof token !== 'string' || !/^[a-fA-F0-9]{64}$/.test(token)) {
     throw new TypeError('Invalid KNJ token format');
   }
-  async function requestOnce(path, { method = 'GET', body, png = false } = {}) {
+  async function requestOnce(path, { method = 'GET', body, png = false, image = false } = {}) {
     const release = await acquireKnjproSlot(token, Math.max(1, maxConcurrent));
     let response;
     try {
@@ -70,7 +70,7 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
         signal: AbortSignal.timeout(15000),
         headers: {
           Authorization: 'Bearer ' + token,
-          Accept: png ? 'image/png' : 'application/json',
+          Accept: png ? 'image/png' : image ? 'image/jpeg,image/png,image/webp' : 'application/json',
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
@@ -97,6 +97,15 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     if (png) {
       if (!response.headers.get('content-type')?.startsWith('image/png')) throw new Error('Unexpected QR content type');
       return response.arrayBuffer();
+    }
+    if (image) {
+      const mime = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
+        throw new Error('Unexpected profile photo content type');
+      }
+      const content = Buffer.from(await response.arrayBuffer());
+      if (!content.length || content.length > 256 * 1024) throw new Error('Unexpected profile photo size');
+      return {content, mime};
     }
     if (response.status === 204) return {data:null};
     return response.json();
@@ -147,6 +156,12 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     listConversations: (instanceId, options) => list('/instances/' + id(instanceId) + '/conversations', options),
     listConversationMessages: (instanceId, phone, options) => list('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/messages', options),
     getConversationAi: (instanceId, phone) => request('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/ai'),
+    // WhatsApp profile photo preview bytes (404 = none/hidden). Contact is
+    // a phone number or a LID JID (digits@lid) for LID-only contacts.
+    profilePhoto: (instanceId, contact) => request(
+      '/instances/' + id(instanceId) + '/conversations/' +
+      (/^\d{5,20}@lid$/.test(String(contact)) ? encodeURIComponent(contact) : phoneSegment(contact)) +
+      '/profile-photo', {image: true}),
     setConversationAi: (instanceId, phone, ai) => request('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/ai', {method: 'PATCH', body: validateConversationAi(ai)}),
     getWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook'),
     setWebhook: (instanceId, webhook) => request('/instances/' + id(instanceId) + '/webhook', {method: 'PUT', body: validateWebhookConfig(webhook)}),
