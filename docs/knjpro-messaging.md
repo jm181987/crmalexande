@@ -24,8 +24,9 @@ Piloto por entorno (una sola empresa, sin fila en base de datos):
 ## Pasos para habilitar (por empresa)
 
 1. Aplicar el SQL manualmente (idempotente, nunca automático), en orden:
-   `scripts/knjpro.sql`, `scripts/knjpro-messaging.sql` y
-   `scripts/knjpro-parity.sql`. El último agrega el estado de pausa IA por
+   `scripts/knjpro.sql`, `scripts/knjpro-messaging.sql`,
+   `scripts/knjpro-parity.sql` y `scripts/knjpro-global-key.sql` (alcance de
+   la clave + auditoría de configuración, ver abajo). El de paridad agrega el estado de pausa IA por
    conversación (`crm_knjpro_contact_ai`), el número comercial
    (`crm_knjpro_settings.commercial_phone`), el origen del mensaje
    (`messages.knjpro_origin`) y un índice de contactos por dígitos del
@@ -134,3 +135,43 @@ El CRM está alineado a este contrato exacto:
 5. **Multimedia**: envío por API con `type` `text|image|document|audio|video`
    y `media_url` HTTPS; recepción con `media` (url/tipo/nombre) en el
    webhook/historial, mostrada inline en el hilo.
+
+## Clave global vs clave de empresa
+
+Con un token **global** KNJ guardado, los selectores empresa/bot/instancia
+de Configuración → Conexiones → KNJ listan **todas** las empresas KNJ que el
+token puede ver (ej. Zarko/Mathias bot 3 y Barão bot 4); con una clave
+**limitada/de empresa** listan solo la suya, como siempre. El alcance se
+detecta en el backend (`key_scope: global|company|unknown`, por marcador de
+permisos de KNJ si lo expone o por cantidad de empresas visibles) y el panel
+muestra una advertencia clara en es/pt/en cuando la clave es global, también
+en la confirmación de guardado con la empresa/bot elegidos.
+
+Para tomar Barão con la clave global: guardar primero el token, actualizar
+opciones, elegir empresa Barão → bot 4 → instancia 4, habilitar y guardar;
+después registrar el webhook y elegir KNJ como proveedor principal. Desde
+ese guardado, mensajería, webhook, estado, QR, ajustes IA e historial operan
+sobre esa empresa/bot/instancia.
+
+Aislamiento (multiempresa/multiusuario, solo flujo KNJ):
+
+- Cada empresa del CRM opera **solo** la empresa/bot/instancia KNJ que su
+  owner eligió y guardó en su fila de `crm_knjpro_settings`; ningún pedido
+  puede apuntar a otra empresa KNJ.
+- Solo el **owner** puede ver/cambiar la configuración (agente, manager y
+  modo soporte reciben 403).
+- Un bot/instancia ya tomado por otra empresa del CRM no se puede robar ni
+  con clave global (409 `knjpro_already_claimed`, sin nombrar a la otra
+  empresa; hay que liberarlo desde esa empresa). Reconfigurar la **misma**
+  empresa del CRM (Mathias 3 → Barão 4) sí está permitido para su owner.
+- La selección se valida contra lo que el token ve: empresa/bot/instancia
+  invisibles o mezclados se rechazan (409 `knjpro_selection_mismatch`). Si
+  KNJ no lista nada (clave limitada sin scopes de lectura), los IDs manuales
+  siguen funcionando sin verificar, como antes.
+- El token nunca se devuelve al frontend ni a otra empresa del CRM: viaja
+  solo al guardar, queda cifrado AES-256-GCM y las respuestas/auditoría solo
+  traen alcance, nombres e IDs.
+- Cada guardado queda auditado en `crm_knjpro_config_audit` (quién, cuándo,
+  empresa/bot/instancia KNJ elegidos y anteriores, alcance de la clave,
+  cantidad de empresas visibles, si se reemplazó el token) y la última
+  configuración se ve en el panel KNJ, solo para el owner.

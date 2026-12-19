@@ -577,13 +577,80 @@ async function listAllKnjpro(fetchPage) {
 }
 const optionError = error => error?.status === 401 || error?.status === 403
   ? 'forbidden_scope' : error?.status === 429 ? 'rate_limited' : 'unavailable';
+
+// Key scope: a global/platform key can see (and therefore operate) every KNJ
+// company; a company key only its own. KNJ may state this on the permissions
+// endpoint; otherwise it is inferred from how many distinct companies the
+// token can list. Inference never downgrades an explicit global marker, and
+// seeing more than one company is always treated as global (warn + audit).
+export function detectKnjproKeyScope(options = {}, permissions = null) {
+  const raw = permissions?.data && typeof permissions.data === 'object'
+    ? permissions.data : (permissions && typeof permissions === 'object' ? permissions : {});
+  const marker = String(raw.key_scope || raw.scope || raw.type || raw.kind || '').toLowerCase();
+  const scopes = Array.isArray(raw.scopes) ? raw.scopes.map(s => String(s).toLowerCase()) : [];
+  const explicitGlobal = raw.global === true || raw.is_global === true ||
+    raw.global_key === true || raw.platform === true ||
+    ['global', 'platform', 'admin', 'all_companies'].includes(marker) ||
+    scopes.some(s => s === '*' || s === 'global' || s === 'platform' || s.startsWith('global:'));
+  const visible = new Set();
+  for (const c of options.companies || []) if (c?.id) visible.add(String(c.id));
+  for (const b of options.bots || []) if (b?.company_id) visible.add(String(b.company_id));
+  for (const i of options.instances || []) if (i?.company_id) visible.add(String(i.company_id));
+  const visibleCompanyIds = [...visible].sort((a, b) => Number(a) - Number(b));
+  const keyScope = explicitGlobal || visibleCompanyIds.length > 1 ? 'global'
+    : visibleCompanyIds.length === 1 ? 'company' : 'unknown';
+  return {key_scope: keyScope, global_key: keyScope === 'global',
+    visible_company_ids: visibleCompanyIds,
+    visible_company_count: visibleCompanyIds.length};
+}
+
+// Validate an owner selection against what the saved token can actually see.
+// A global key may pick any visible company (e.g. Barão/bot 4 instead of
+// Mathias/bot 3), but company/bot/instance must belong together and be
+// visible to that token: hand-typed or stale IDs cannot silently point this
+// CRM company at a KNJ company the token cannot see, or mix one company's
+// bot with another's ID. When KNJ lists nothing (scope/availability), the
+// selection is left unverified so a limited key with manual IDs keeps
+// working exactly as before.
+export function validateKnjproSelection(options = {}, selection = {}) {
+  const want = v => v === null || v === undefined || v === '' ? null : String(v);
+  const companyId = want(selection.knj_company_id);
+  const botId = want(selection.bot_id);
+  const instanceId = want(selection.instance_id);
+  const companies = options.companies || [], bots = options.bots || [],
+    instances = options.instances || [];
+  const errors = [];
+  const company = companyId ? companies.find(c => String(c.id) === companyId) || null : null;
+  const bot = botId ? bots.find(b => String(b.id) === botId) || null : null;
+  const instance = instanceId
+    ? instances.find(i => String(i.id) === instanceId) || null : null;
+  if (companyId && companies.length && !company) errors.push('company_not_visible');
+  if (botId && bots.length && !bot) errors.push('bot_not_visible');
+  if (instanceId && instances.length && !instance) errors.push('instance_not_visible');
+  if (bot && companyId && bot.company_id && String(bot.company_id) !== companyId)
+    errors.push('bot_company_mismatch');
+  if (instance && companyId && instance.company_id &&
+      String(instance.company_id) !== companyId) errors.push('instance_company_mismatch');
+  if (instance && botId && String(instance.bot_id || instance.id) !== botId)
+    errors.push('instance_bot_mismatch');
+  const checked = Boolean(
+    (companyId && companies.length) || (botId && bots.length) ||
+    (instanceId && instances.length));
+  return {ok: errors.length === 0, verified: checked && errors.length === 0,
+    errors, company, bot, instance,
+    ...detectKnjproKeyScope(options, options.permissions || null)};
+}
 // client: createKnjproClient(). Returns normalized options plus per-resource
 // errors; never throws for a single resource failing.
 export async function fetchKnjproOptions(client) {
-  const [companies, bots, instances] = await Promise.allSettled([
+  const [companies, bots, instances, permissions] = await Promise.allSettled([
     listAllKnjpro(after => client.companies({limit: 100, after})),
     listAllKnjpro(after => client.bots({limit: 100, after})),
-    listAllKnjpro(after => client.instances({limit: 100, after}))
+    listAllKnjpro(after => client.instances({limit: 100, after})),
+    // Optional explicit global/company marker; older KNJ deployments may
+    // reject it, in which case scope is inferred from visible companies.
+    typeof client.permissions === 'function'
+      ? client.permissions() : Promise.reject(new Error('unsupported'))
   ]);
   const errors = {};
   if (companies.status === 'rejected') errors.companies = optionError(companies.reason);
@@ -613,6 +680,10 @@ export async function fetchKnjproOptions(client) {
     companyOptions = [...seen.values()];
     if (errors.companies) errors.companies = errors.companies + '_from_bots';
   }
-  return {companies: companyOptions, bots: botOptions, instances: instanceOptions,
-    instances_from_bots: instancesFromBots, errors};
+  const normalized = {companies: companyOptions, bots: botOptions,
+    instances: instanceOptions, instances_from_bots: instancesFromBots, errors};
+  // Only the derived scope is exposed; the raw permissions payload (and the
+  // token itself) never leave the backend.
+  return {...normalized, ...detectKnjproKeyScope(normalized,
+    permissions.status === 'fulfilled' ? permissions.value : null)};
 }
