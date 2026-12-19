@@ -1,6 +1,11 @@
 import {Router} from 'express';
 import {query} from './db.js';
+import {ensureFollowupSchema,isMissingSchema,FOLLOWUP_SQL_HINT} from './followup-automation.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
+// Automatizaciones (seguimiento por inactividad) must degrade, not 500,
+// when crm_automation_rules is missing: repair once, else [] / 503 + SQL.
+const automationQuery=async(fn)=>{try{return await fn()}catch(e){if(!isMissingSchema(e))throw e;if(await ensureFollowupSchema(query)){try{return await fn()}catch(e2){if(!isMissingSchema(e2))throw e2}}throw Object.assign(new Error(FOLLOWUP_SQL_HINT),{status:503,code:'FOLLOWUP_SQL_PENDING'})}};
+const automationRoute=fn=>safe(async(req,res)=>{try{await fn(req,res)}catch(e){if(e?.status===503)return res.status(503).json({error:e.message,code:e.code});throw e}});
 const valid=s=>typeof s==='string'&&s.trim().length>0;
 const permitted=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.status(403).json({error:'Forbidden'});
 export function registerModuleRoutes(app,auth){
@@ -16,18 +21,18 @@ export function registerModuleRoutes(app,auth){
  query('SELECT u.name,count(o.id)::int deals,coalesce(sum(o.value) FILTER (WHERE o.status=\'won\'),0)::float won FROM users u LEFT JOIN opportunities o ON o.owner_id=u.id AND o.company_id=$1 WHERE u.company_id=$1'+(req.user.role==='agent'?' AND u.id=$2':'')+' GROUP BY u.id,u.name ORDER BY won DESC',args)
  ]);res.json({contacts:contacts.rows,deals:deals.rows,tasks:tasks.rows,appointments:appointments.rows[0].n,stages:stages.rows,agents:agents.rows});
  }));
- r.get('/automation-rules',safe(async(req,res)=>{const x=await query('SELECT * FROM crm_automation_rules WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]);res.json(x.rows)}));
- r.post('/automation-rules',safe(async(req,res)=>{
+ r.get('/automation-rules',safe(async(req,res)=>{try{const x=await automationQuery(()=>query('SELECT * FROM crm_automation_rules WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]));res.json(x.rows)}catch(e){if(e?.status===503)return res.json([]);throw e}}));
+ r.post('/automation-rules',automationRoute(async(req,res)=>{
   const {name,trigger_event='manual',action_type='create_task',config={}}=req.body||{};
   if(!valid(name)||name.length>150||!['manual','contact_inactive','opportunity_status'].includes(trigger_event)||action_type!=='create_task'||!config||typeof config!=='object'||Array.isArray(config))return res.status(400).json({error:'Invalid rule'});
   if(trigger_event!=='manual'&&(!Number.isInteger(config.days)||config.days<1||config.days>365||(config.tag!==undefined&&(typeof config.tag!=='string'||config.tag.length>100))))return res.status(400).json({error:'Invalid inactivity configuration'});
   if(trigger_event==='opportunity_status'&&!['open','won','lost','abandoned'].includes(config.status))return res.status(400).json({error:'Invalid opportunity status'});
   const safeConfig=trigger_event!=='manual'?{days:config.days,...(config.tag?{tag:config.tag}:{}),...(trigger_event==='opportunity_status'?{status:config.status}:{})}:{};
-  const x=await query('INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.user.company_id,name.trim(),trigger_event,action_type,JSON.stringify(safeConfig)]);
+  const x=await automationQuery(()=>query('INSERT INTO crm_automation_rules(company_id,name,trigger_event,action_type,config) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.user.company_id,name.trim(),trigger_event,action_type,JSON.stringify(safeConfig)]));
   res.status(201).json(x.rows[0]);
  }));
- r.patch('/automation-rules/:id',safe(async(req,res)=>{if(typeof req.body.enabled!=='boolean')return res.status(400).json({error:'Invalid status'});const x=await query('UPDATE crm_automation_rules SET enabled=$3 WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,req.body.enabled]);if(!x.rowCount)return res.sendStatus(404);res.json(x.rows[0])}));
- r.delete('/automation-rules/:id',safe(async(req,res)=>{const x=await query('DELETE FROM crm_automation_rules WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({ok:true})}));
+ r.patch('/automation-rules/:id',automationRoute(async(req,res)=>{if(typeof req.body.enabled!=='boolean')return res.status(400).json({error:'Invalid status'});const x=await automationQuery(()=>query('UPDATE crm_automation_rules SET enabled=$3 WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,req.body.enabled]));if(!x.rowCount)return res.sendStatus(404);res.json(x.rows[0])}));
+ r.delete('/automation-rules/:id',automationRoute(async(req,res)=>{const x=await automationQuery(()=>query('DELETE FROM crm_automation_rules WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]));if(!x.rowCount)return res.sendStatus(404);res.json({ok:true})}));
  r.get('/campaigns',safe(async(req,res)=>{const x=await query('SELECT * FROM crm_campaigns WHERE company_id=$1 ORDER BY created_at DESC',[req.user.company_id]);res.json(x.rows)}));
  r.post('/campaigns',safe(async(req,res)=>{const {name,channel='whatsapp',content='',template_name=null}=req.body;if(!valid(name)||!['whatsapp','email','sms'].includes(channel)||typeof content!=='string'||content.length>10000||(channel==='email'&&/^\s*</.test(content)&&(/<\s*(script|iframe|object|embed|form|svg|meta|base)\b/i.test(content)||/\bon[a-z]+\s*=/i.test(content)||/javascript\s*:/i.test(content))))return res.status(400).json({error:'Invalid or unsafe campaign HTML'});const x=await query('INSERT INTO crm_campaigns(company_id,name,channel,content,template_name) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.user.company_id,name.trim(),channel,content,template_name]);res.status(201).json(x.rows[0])}));
  r.delete('/campaigns/:id',safe(async(req,res)=>{try{const x=await query('DELETE FROM crm_campaigns WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({ok:true})}catch(e){if(e?.code==='23503')return res.status(409).json({error:'La campaña tiene envíos registrados; pausala en vez de eliminarla'});throw e}}));
