@@ -1,6 +1,7 @@
 import pg from 'pg';
 import 'dotenv/config';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {createConcurrencyLimiter} from './concurrency.js';
 
 // Pool hardening (CRM hang fix):
 // - pipeline:true lets one tenant query submit BEGIN + set_config + SQL +
@@ -45,11 +46,20 @@ export async function tenantQuery(client,sql,args,tenant){
  }
 }
 
+// Dashboard fan-out (4 endpoints, Promise.all inside two of them) used to
+// fire ~15 tenant queries at a pool of 10: checkouts queued past the 5 s
+// connection timeout and the screen failed to load. Cap concurrent tenant
+// queries below the pool size; extra work queues here instead.
+const tenantLimiter=createConcurrencyLimiter(
+ Math.max(2,Math.min(8,Number(process.env.DB_TENANT_CONCURRENCY)||6)));
+
 export const query=async(sql,args=[])=>{
  const tenant=tenantContext.getStore()?.companyId;
  if(!tenant)return pool.query(sql,args);
- const client=await pool.connect();
- try{
-  return await tenantQuery(client,sql,args,tenant);
- }finally{client.release()}
+ return tenantLimiter.run(async()=>{
+  const client=await pool.connect();
+  try{
+   return await tenantQuery(client,sql,args,tenant);
+  }finally{client.release()}
+ });
 };
