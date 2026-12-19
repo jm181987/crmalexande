@@ -6,14 +6,25 @@ const BOT_ORIGINS = ['bot', 'ai', 'ia', 'assistant', 'followup', 'follow_up', 'f
 const HUMAN_ORIGINS = ['human', 'agent', 'crm', 'operator', 'manual', 'campaign',
   'broadcast', 'reminder', 'appointment'];
 
-export function messageIdentity(message, contactName, lang = 'es') {
+export function companyAiName(companyName, lang = 'es') {
+  const name = String(companyName || '').trim().replace(/\s+/g, ' ');
+  if (name) return name + ' IA';
+  return {es: 'Asistente IA', pt: 'Assistente IA', en: 'AI Assistant'}[lang] || 'Asistente IA';
+}
+
+export function messageIdentity(message, contactName, lang = 'es', companyName = null) {
+  // The conversation tenant's registered name wins; the caller's active
+  // company is only a fallback. Never hardcode a provider brand here.
+  const registeredCompany = String(message?.company_name || companyName || '')
+    .trim().replace(/\s+/g, ' ');
+  const aiName = companyAiName(registeredCompany, lang);
   const external = String(message?.external_id || '');
   const isKnj = external.startsWith('knjpro:') || Boolean(message?.knjpro_origin);
   const origin = String(message?.knjpro_origin || '').toLowerCase();
   const labels = {
     customer: {es: 'Cliente', pt: 'Cliente', en: 'Customer'},
     human: {es: 'Humano', pt: 'Humano', en: 'Human'},
-    unknown: {es: 'KNJ', pt: 'KNJ', en: 'KNJ'}
+    unknown: {es: 'WhatsApp', pt: 'WhatsApp', en: 'WhatsApp'}
   };
   const pick = key => labels[key][lang] || labels[key].es;
 
@@ -21,7 +32,7 @@ export function messageIdentity(message, contactName, lang = 'es') {
   // Origin wins over a stale direction: rows synced before the in/out fix
   // were stored inbound even when the bot/human sent them.
   if (BOT_ORIGINS.includes(origin)) {
-    return {kind: 'bot', side: 'right', label: '🤖 IA KNJ', name: 'IA KNJ'};
+    return {kind: 'bot', side: 'right', label: '🤖 ' + aiName, name: aiName};
   }
   if (HUMAN_ORIGINS.includes(origin) || (isKnj && message?.sender_id)) {
     const name = message?.sender_name || pick('human');
@@ -32,10 +43,11 @@ export function messageIdentity(message, contactName, lang = 'es') {
     return {kind: 'customer', side: 'left', label: '👤 ' + name, name};
   }
   if (isKnj && origin === 'unknown') {
-    return {kind: 'unknown', side: 'right', label: pick('unknown'), name: 'KNJ'};
+    const name = registeredCompany || pick('unknown');
+    return {kind: 'unknown', side: 'right', label: name, name};
   }
   if (isKnj && message?.direction === 'outbound' && !message?.sender_id) {
-    return {kind: 'bot', side: 'right', label: '🤖 IA KNJ', name: 'IA KNJ'};
+    return {kind: 'bot', side: 'right', label: '🤖 ' + aiName, name: aiName};
   }
   const out = message?.direction === 'outbound';
   return {kind: out ? 'human' : 'customer', side: out ? 'right' : 'left',

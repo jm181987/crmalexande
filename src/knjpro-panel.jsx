@@ -1,5 +1,6 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {rateLimitMessage} from './rate-limit.js';
+import {companyAiName} from './message-identity.js';
 
 const STRINGS = {
   es: {
@@ -40,7 +41,7 @@ const STRINGS = {
     commercialPhone: 'Número comercial propio (recordatorios internos)', syncHistory: 'Sincronizar historial KNJ',
     confirmSync: '¿Traer contactos, nombres, números y respuestas del bot desde KNJ al CRM?',
     pauseAi: 'Pausar IA (todas las conversaciones)', resumeAi: 'Reactivar IA',
-    followup: 'Seguimientos automáticos IA', confirmAi: '¿Cambiar el estado global de la IA KNJ?',
+    followup: 'Seguimientos automáticos IA', confirmAi: name => '¿Cambiar el estado global de ' + name + '?',
     webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
   },
   pt: {
@@ -81,7 +82,7 @@ const STRINGS = {
     commercialPhone: 'Número comercial próprio (lembretes internos)', syncHistory: 'Sincronizar histórico KNJ',
     confirmSync: 'Trazer contatos, nomes, números e respostas do bot do KNJ para o CRM?',
     pauseAi: 'Pausar IA (todas as conversas)', resumeAi: 'Reativar IA',
-    followup: 'Follow-ups automáticos IA', confirmAi: 'Alterar o estado global da IA KNJ?',
+    followup: 'Follow-ups automáticos IA', confirmAi: name => 'Alterar o estado global da ' + name + '?',
     webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
   },
   en: {
@@ -122,13 +123,14 @@ const STRINGS = {
     commercialPhone: 'Own commercial number (internal reminders)', syncHistory: 'Sync KNJ history',
     confirmSync: 'Pull contacts, names, numbers and bot replies from KNJ into the CRM?',
     pauseAi: 'Pause AI (all conversations)', resumeAi: 'Resume AI',
-    followup: 'Automatic AI follow-ups', confirmAi: 'Change the global KNJ AI state?',
+    followup: 'Automatic AI follow-ups', confirmAi: name => 'Change the global ' + name + ' state?',
     webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
   }
 };
 
-export default function KnjproPanel({lang = 'es'}) {
+export default function KnjproPanel({lang = 'es', companyName = null}) {
   const t = STRINGS[lang] || STRINGS.es;
+  const aiName = companyAiName(companyName, lang);
   const [config, setConfig] = useState(null);
   const [configState, setConfigState] = useState('loading'); // loading|ready|forbidden|error
   const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false, commercial_phone: ''});
@@ -237,7 +239,7 @@ export default function KnjproPanel({lang = 'es'}) {
   }
   const settingsData = settings?.settings && typeof settings.settings === 'object' ? settings.settings : settings;
   async function patchSettings(patch) {
-    if (!window.confirm(t.confirmAi)) return;
+    if (!window.confirm(t.confirmAi(aiName))) return;
     setBusy(true);
     try {
       const r = await fetch('/api/knjpro/settings', {method: 'PATCH', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirm: true, settings: patch})});
@@ -292,8 +294,8 @@ export default function KnjproPanel({lang = 'es'}) {
     {notice && <p role="status">{notice}</p>}
     {status && <p>{t.state}: {status.status}{status.phone ? ' · +' + status.phone : ''}</p>}
     {settingsData && <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center'}}>
-      <span>{t.ai}: {settingsData.ai_enabled === true ? t.yes : t.no} · {t.followup}: {settingsData.conversation_settings?.followupEnabled === true ? t.yes : t.no}</span>
-      <button type="button" disabled={busy} onClick={() => patchSettings({ai_enabled: settingsData.ai_enabled !== true})}>{settingsData.ai_enabled === true ? t.pauseAi : t.resumeAi}</button>
+      <span>{aiName}: {settingsData.ai_enabled === true ? t.yes : t.no} · {t.followup}: {settingsData.conversation_settings?.followupEnabled === true ? t.yes : t.no}</span>
+      <button type="button" disabled={busy} onClick={() => patchSettings({ai_enabled: settingsData.ai_enabled !== true})}>{(settingsData.ai_enabled === true ? t.pauseAi : t.resumeAi) + ' · ' + aiName}</button>
       <button type="button" disabled={busy} onClick={() => patchSettings({conversation_settings: {followupEnabled: settingsData.conversation_settings?.followupEnabled !== true}})}>{t.followup}: {settingsData.conversation_settings?.followupEnabled === true ? t.no : t.yes}</button>
     </div>}
     {configState === 'loading' && <p role="status">{t.loading}</p>}
