@@ -26,7 +26,7 @@ import {registerUnsubscribe} from './campaign-unsubscribe.js';
 import {registerSendgridEvents} from './sendgrid-events.js';
 import {runFollowupAutomations,getFollowupSettings,saveFollowupSettings} from './followup-automation.js';
 import {startAutomationScheduler} from './automation-scheduler.js';
-import {queueAppointmentReminders,dispatchAppointmentReminders,queueInternalAppointmentReminders,dispatchInternalAppointmentReminders} from './appointment-reminders.js';
+import {queueAppointmentReminders,dispatchAppointmentReminders,queueInternalAppointmentReminders,dispatchInternalAppointmentReminders,appointmentRemindersEngineStatus} from './appointment-reminders.js';
 import {timingSafeEqual,createHash} from 'node:crypto';
 import {isValidUserEmail} from './user-validation.js';
 import {createRequestCounter,routeTemplate} from './request-metrics.js';
@@ -993,7 +993,7 @@ app.get('/api/appointments/:id/reminders',auth,asyncRoute(async(req,res)=>{
  if(!appointment.rowCount)return res.status(404).json({error:'Appointment not found'});
  const sql="SELECT 'client' AS recipient,offset_minutes,status,due_at,sent_at,error_code,external_id FROM public.crm_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 UNION ALL SELECT 'commercial' AS recipient,offset_minutes,status,due_at,sent_at,error_code,external_id FROM public.crm_internal_appointment_reminders WHERE company_id=$1 AND appointment_id=$2 ORDER BY due_at,recipient";
  let reminders=[];try{reminders=(await query(sql,[req.user.company_id,req.params.id])).rows}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
- res.json({appointment:appointment.rows[0],reminders});
+ res.json({appointment:appointment.rows[0],reminders,engine:appointmentRemindersEngineStatus()});
 }));
 app.post('/api/appointments',auth,asyncRoute(async(req,res)=>{
  const {title,contact_id,start_at,end_at,whatsapp_reminders=false,internal_reminders=true}=req.body;
@@ -1008,9 +1008,10 @@ app.post('/api/appointments',auth,asyncRoute(async(req,res)=>{
  const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND status='scheduled' AND start_at<$4 AND end_at>$3 LIMIT 1",[req.user.company_id,req.user.id,start_at,end_at]);
  if(conflict.rowCount)return res.status(409).json({error:'Time conflict'});
  const result=await query('INSERT INTO appointments(company_id,contact_id,owner_id,title,start_at,end_at) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[req.user.company_id,contact_id||null,req.user.id,title.trim(),start_at,end_at]);
- if(internal_reminders!==false&&process.env.CRM_APPOINTMENT_REMINDERS_ENABLED==='true')await queueInternalAppointmentReminders(result.rows[0]);
+ const remindersEngine=appointmentRemindersEngineStatus();
+ if(internal_reminders!==false&&remindersEngine.enabled)await queueInternalAppointmentReminders(result.rows[0]);
  if(whatsapp_reminders)await queueAppointmentReminders(result.rows[0]);
- res.status(201).json(result.rows[0]);
+ res.status(201).json({...result.rows[0],reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
 }));
 app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  const {title,contact_id,start_at,end_at,whatsapp_reminders=false,internal_reminders=true}=req.body;
@@ -1028,11 +1029,12 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  if(conflict.rowCount)return res.status(409).json({error:'Time conflict'});
  const updated=await query('UPDATE appointments SET title=$3,contact_id=$4,start_at=$5,end_at=$6 WHERE company_id=$1 AND id=$2 RETURNING *',[req.user.company_id,req.params.id,title.trim(),contact_id||null,start_at,end_at]);
  for(const t of ['crm_appointment_reminders','crm_internal_appointment_reminders']){try{await query('DELETE FROM public.'+t+" WHERE company_id=$1 AND appointment_id=$2 AND status IN ('pending','failed','skipped')",[req.user.company_id,req.params.id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}}
- if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED==='true'){
+ const remindersEngine=appointmentRemindersEngineStatus();
+ if(remindersEngine.enabled){
   if(internal_reminders!==false)await queueInternalAppointmentReminders(updated.rows[0]);
   if(whatsapp_reminders)await queueAppointmentReminders(updated.rows[0]);
  }
- res.json(updated.rows[0]);
+ res.json({...updated.rows[0],reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
 }));
 app.delete('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  const existing=await query('SELECT id FROM appointments WHERE company_id=$1 AND id=$2'+ownerSql(req.user,'owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);

@@ -63,13 +63,16 @@ test('settings read repairs missing schema once and retries', async () => {
     if (selects === 1) throw missing();
     return {rows: [{enabled: true, config: {days: 5}}], rowCount: 1};
   };
-  assert.deepEqual(await getFollowupSettings(COMPANY, queryFn),
-    {enabled: true, days: 5});
+  const firstRead = await getFollowupSettings(COMPANY, queryFn);
+  assert.equal(firstRead.enabled, true);
+  assert.equal(firstRead.days, 5);
+  assert.equal(typeof firstRead.engine.running, 'boolean');
   assert.ok(ddl > 0);
   // Repair is cached per process: no DDL on the next read.
   const before = ddl;
-  assert.deepEqual(await getFollowupSettings(COMPANY, queryFn),
-    {enabled: true, days: 5});
+  const secondRead = await getFollowupSettings(COMPANY, queryFn);
+  assert.equal(secondRead.enabled, true);
+  assert.equal(secondRead.days, 5);
   assert.equal(ddl, before);
 });
 
@@ -116,9 +119,11 @@ test('settings save inserts company-scoped rule after repair', async () => {
     }
     return {rows: [], rowCount: 1};
   };
-  assert.deepEqual(
-    await saveFollowupSettings(COMPANY, {days: 7, enabled: true}, queryFn),
-    {enabled: true, days: 7});
+  const saved = await saveFollowupSettings(
+    COMPANY, {days: 7, enabled: true}, queryFn);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.days, 7);
+  assert.equal(typeof saved.engine.running, 'boolean');
   const insert = seen.find(x => x.sql.includes('INSERT INTO crm_automation_rules'));
   assert.equal(insert.args[0], COMPANY);
   assert.deepEqual(insert.args.slice(1), [7, true]);
@@ -158,7 +163,7 @@ test('routes degrade and SQL script is idempotent', () => {
     /app\.put\('\/api\/opportunities\/followup-settings',auth,manager/);
   const modules = src('server/modules.js');
   assert.match(modules, /automationQuery/);
-  assert.match(modules, /status===503\)return res\.json\(\[\]\)/);
+  assert.match(modules, /status===503\)return res\.json\(\{rules:\[\],engine/);
   const sql = src('scripts/followup-automation.sql');
   assert.match(sql, /CREATE TABLE IF NOT EXISTS crm_automation_rules/);
   assert.match(sql, /CREATE TABLE IF NOT EXISTS crm_automation_executions/);
