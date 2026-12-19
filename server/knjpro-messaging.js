@@ -1,5 +1,6 @@
 import {createCipheriv, createDecipheriv, createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
+import {routeInboundByArea} from './agent-areas.js';
 import {signedMediaPath} from './media-access.js';
 import {
   createKnjproClient, verifyKnjproSignature, normalizeKnjproWebhook,
@@ -298,7 +299,14 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
       touchNow ? [identity.conversation_id, unread]
                : [identity.conversation_id, unread, event.created_at || null]);
   }
-  return {stored: Boolean(saved.rows[0]?.inserted ?? saved.rowCount > 0), ...identity};
+  const stored = Boolean(saved.rows[0]?.inserted ?? saved.rowCount > 0);
+  // Agent-area routing on live inbound only (history sync must not
+  // reassign old conversations). Never blocks ingestion.
+  if (stored && touchNow && event.direction === 'inbound') {
+    await routeInboundByArea({companyId, conversationId: identity.conversation_id,
+      text: event.body, signal: event.routing || null}, queryFn);
+  }
+  return {stored, ...identity};
 }
 
 export async function storeKnjproStatus(event, queryFn = query) {

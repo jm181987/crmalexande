@@ -1454,3 +1454,21 @@ body,#root{width:100%;max-width:100%;min-width:0;overflow-x:clip}
 :root[data-theme="dark"] .overlay .modal .error{color:#fca5a5}
 
 .wa-sender{display:block;font-size:11px;font-weight:700;margin-bottom:3px;color:#146a47}.wa-from-customer .wa-sender{color:#52657e}.wa-from-bot .wa-sender{color:#6d28d9}.wa-from-human .wa-sender{color:#146a47}
+
+/* Agent-area routing */
+.wa-assignee-badge{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wa-assignee-badge.assigned{background:rgba(37,99,235,.14);color:#1d4ed8}
+.wa-assignee-badge.queue{background:rgba(217,119,6,.16);color:#b45309}
+.wa-thread-preview{flex-wrap:wrap;gap:4px}
+.wa-notify-assignee{font-size:12px;font-weight:600;margin:2px 0}
+.agent-area-wrap{position:relative;display:inline-block}
+.agent-area-panel{position:absolute;z-index:40;top:calc(100% + 8px);left:0;width:min(680px,92vw);max-height:75vh;overflow:auto;background:var(--surface,#fff);color:inherit;border:1px solid var(--border,#ddd);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.25);padding:16px;text-align:left}
+.agent-area-panel h3{margin:0 0 6px}.agent-area-panel h4{margin:14px 0 8px}
+.agent-area-panel p{font-size:13px;line-height:1.5}
+.agent-area-sql{color:#b45309;font-weight:600}
+.agent-area-check{display:flex;gap:8px;align-items:center;font-weight:600;margin:10px 0}
+.agent-area-row{display:grid;grid-template-columns:minmax(120px,1fr) minmax(180px,2fr) auto;gap:8px;align-items:center;margin-bottom:8px}
+.agent-area-row input{min-height:40px;padding:8px 10px;border:1px solid var(--border,#ccc);border-radius:9px;background:transparent;color:inherit;width:100%;box-sizing:border-box}
+.agent-area-actions{display:flex;gap:12px;align-items:center;margin-top:14px}
+.agent-area-actions button{min-height:44px;padding:10px 18px}
+@media(max-width:640px){.agent-area-row{grid-template-columns:1fr}.agent-area-panel{position:fixed;left:4vw;right:4vw;top:12vh;width:auto}}

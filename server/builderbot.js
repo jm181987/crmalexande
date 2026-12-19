@@ -1,5 +1,6 @@
 import {createCipheriv,createDecipheriv,createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {query} from './db.js';
+import {routeInboundByArea} from './agent-areas.js';
 import {knjproMessagingStatus,knjproCompanyConfig,knjproMessagingReady} from './knjpro-messaging.js';
 import {createKnjproClient,knjproInstanceState} from './knjpro.js';
 const base='https://app.builderbot.cloud/api/v2/';
@@ -258,7 +259,7 @@ async function syncWebhookMessage(companyId,botId,payload,eventHash){
  }
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[conversation.rows[0].id,event.direction,messageBody,external]);
  if(saved.rowCount){
-  if(event.direction==='inbound')await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
+  if(event.direction==='inbound'){await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);await routeInboundByArea({companyId,conversationId:conversation.rows[0].id,text:event.body},query)}
   else await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
  }
  return Boolean(saved.rowCount);

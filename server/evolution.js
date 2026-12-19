@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {query} from './db.js';
+import {routeInboundByArea} from './agent-areas.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const env=()=>({url:(process.env.EVOLUTION_API_URL||'').replace(/\/$/,''),key:process.env.EVOLUTION_API_KEY,instance:process.env.EVOLUTION_INSTANCE,company:process.env.EVOLUTION_COMPANY_ID,hook:process.env.EVOLUTION_WEBHOOK_SECRET});
 const enabled=e=>Boolean(e.url?.startsWith('https://')&&e.key&&e.instance&&e.company&&e.hook);
@@ -19,7 +20,7 @@ export function registerEvolution(app,auth){
  if(!conversation.rowCount)conversation=await query("INSERT INTO conversations(company_id,contact_id,channel,external_id) VALUES($1,$2,'whatsapp',$3) RETURNING id",[e.company,c.rows[0].id,phone]);
  const body=m.conversation||m.extendedTextMessage?.text||('[WhatsApp '+String(item.messageType||'media')+']');
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,'inbound',$2,$3) ON CONFLICT DO NOTHING RETURNING id",[conversation.rows[0].id,String(body).slice(0,10000),external]);
- if(saved.rowCount)await query('UPDATE conversations SET unread_count=unread_count+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
+ if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);await routeInboundByArea({companyId:e.company,conversationId:conversation.rows[0].id,text:String(body)},query)}
  }res.sendStatus(200);
  }));
  app.get('/api/evolution/status',auth,(req,res)=>{const e=env();res.json({configured:enabled(e)&&req.user.company_id===e.company,provider:'evolution_api',instance:enabled(e)&&req.user.company_id===e.company?e.instance:null})});

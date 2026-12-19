@@ -32,6 +32,7 @@ import {isValidUserEmail} from './user-validation.js';
 import {createRequestCounter,routeTemplate} from './request-metrics.js';
 import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
+import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 // Business timezone for all server-side local date operations. Persist instants in UTC.
 process.env.TZ='America/Montevideo';
 const app=express(),secret=process.env.JWT_SECRET;
@@ -134,6 +135,7 @@ const auth=asyncRoute(async(req,res,next)=>{
 });
 const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'?next():res.status(403).json({error:'Forbidden'});
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.status(403).json({error:'Forbidden'});
+registerAgentAreaRoutes(app,{auth,manager,query,asyncRoute});
 // Worker is disabled by default. Configure a private scheduler with a long bearer secret.
 app.post('/api/internal/automation-run',asyncRoute(async(req,res)=>{
  const expected=process.env.CAMPAIGN_WORKER_SECRET||'',provided=String(req.headers.authorization||'').replace(/^Bearer /,'');
@@ -361,7 +363,7 @@ app.get('/api/platform/companies/:id/users',auth,platformAdmin,asyncRoute(async(
  const r=await pool.query('SELECT id,name,email,role,is_active FROM public.users WHERE company_id=$1 ORDER BY name',[req.params.id]);res.json(r.rows);
 }));
 app.post('/api/platform/companies/:id/users',auth,platformAdmin,asyncRoute(async(req,res)=>{
- const {name,email,password,role='agent'}=req.body||{};
+ const {name,email,password,role='agent',agent_area,agent_secondary_areas}=req.body||{};
  if(!validUuid(req.params.id)||!valid(name)||name.trim().length>120||!valid(email)||!isValidUserEmail(email)||typeof password!=='string'||password.length<12||!['owner','manager','agent'].includes(role))return res.status(400).json({error:'Invalid user details or password under 12 characters'});
  const company=await pool.query('SELECT id FROM public.companies WHERE id=$1',[req.params.id]);if(!company.rowCount)return res.sendStatus(404);
  const r=await pool.query('INSERT INTO public.users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.params.id,name.trim(),email.trim(),await bcrypt.hash(password,12),role]);res.status(201).json(r.rows[0]);
@@ -550,7 +552,7 @@ app.get('/api/dashboard/whatsapp-incoming',auth,asyncRoute(async(req,res)=>{
  const since=String(req.query.since||'');
  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(since)||!Number.isFinite(Date.parse(since)))return res.status(400).json({error:'Invalid cursor'});
  const u=req.user;
- const r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,c.name AS contact_name,c.phone AS contact_phone FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null]);
+ let r;try{r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,v.assignment_area,v.assignment_reason,c.name AS contact_name,c.phone AS contact_phone,au.name AS assignee_name,au.agent_area AS assignee_area FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id LEFT JOIN public.users au ON au.id=v.assignee_id AND au.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}catch(e){if(e?.code!=='42703')throw e;r=await query("SELECT m.id,m.created_at,m.body,v.id AS conversation_id,c.name AS contact_name,c.phone AS contact_phone FROM public.messages m JOIN public.conversations v ON v.id=m.conversation_id JOIN public.contacts c ON c.id=v.contact_id AND c.company_id=v.company_id WHERE v.company_id=$1 AND v.channel='whatsapp' AND m.direction='inbound' AND m.created_at>$2::timestamptz AND ($3::uuid IS NULL OR v.assignee_id=$3) ORDER BY m.created_at DESC LIMIT 20",[u.company_id,since,u.role==='agent'?u.id:null])}
  res.set('Cache-Control','no-store');
  res.json({items:r.rows});
 }));
@@ -636,17 +638,17 @@ app.put('/api/users/:id/permissions',auth,owner,asyncRoute(async(req,res)=>{
  }catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
  res.json({saved:true});
 }));
-app.get('/api/users',auth,asyncRoute(async(req,res)=>{const r=await query('SELECT id,name,email,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);res.json(r.rows);}));
+app.get('/api/users',auth,asyncRoute(async(req,res)=>{try{const r=await query('SELECT id,name,email,role,agent_area,agent_secondary_areas FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);return res.json(r.rows)}catch(e){if(e?.code!=='42703')throw e;const r=await query('SELECT id,name,email,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name',[req.user.company_id]);res.json(r.rows)}}));
 app.post('/api/users',auth,owner,asyncRoute(async(req,res)=>{
  const {name,email,password,role='agent'}=req.body||{};
  if(!valid(name)||name.trim().length>120)return res.status(400).json({error:'Ingresá un nombre válido (máximo 120 caracteres)'});
  if(!valid(email)||email.trim().length>254||!isValidUserEmail(email))return res.status(400).json({error:'Ingresá un correo electrónico válido'});
  if(typeof password!=='string'||password.length<12)return res.status(400).json({error:'La contraseña debe tener al menos 12 caracteres'});
  if(!['owner','manager','agent'].includes(role))return res.status(400).json({error:'Seleccioná un rol válido: usuario, manager u owner'});
- const r=await query('INSERT INTO users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role]);void notifyTelegram(req.user.company_id,'security_access','Usuario creado: '+r.rows[0].name+' ('+r.rows[0].email+') · Rol: '+r.rows[0].role);res.status(201).json(r.rows[0]);
+ let r;try{r=await query('INSERT INTO users(company_id,name,email,password_hash,role,agent_area,agent_secondary_areas) VALUES($1,$2,lower($3),$4,$5,$6,$7) RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role,role==='agent'?cleanAreaName(agent_area):null,role==='agent'?cleanAreaList(agent_secondary_areas):[]])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});r=await query('INSERT INTO users(company_id,name,email,password_hash,role) VALUES($1,$2,lower($3),$4,$5) RETURNING id,name,email,role',[req.user.company_id,name.trim(),email.trim(),await bcrypt.hash(password,12),role])}void notifyTelegram(req.user.company_id,'security_access','Usuario creado: '+r.rows[0].name+' ('+r.rows[0].email+') · Rol: '+r.rows[0].role);res.status(201).json(r.rows[0]);
 }));
 app.patch('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
- const {name,email,role,password}=req.body||{};
+ const {name,email,role,password,agent_area,agent_secondary_areas}=req.body||{};
  if((name!==undefined&&(!valid(name)||name.length>120))||(email!==undefined&&(!valid(email)||email.length>254))||(role!==undefined&&!['owner','manager','agent'].includes(role))||(password!==undefined&&(typeof password!=='string'||password.length<12)))return res.status(400).json({error:'Datos inválidos; contraseña mínima de 12 caracteres'});
  const current=await query('SELECT id,role,email FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[req.params.id,req.user.company_id]);
  if(current.rowCount&&isProtectedAccount(current.rows[0].email))return res.status(403).json({error:'La cuenta principal está protegida contra modificaciones'});
@@ -657,7 +659,7 @@ app.patch('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
   if(req.params.id===String(req.user.id))return res.status(409).json({error:'No podés quitarte tu propio rol owner'});
  }
  const hash=password?await bcrypt.hash(password,12):null;
- const x=await query('UPDATE users SET name=COALESCE($3,name),email=COALESCE(lower($4),email),role=COALESCE($5,role),password_hash=COALESCE($6,password_hash) WHERE id=$1 AND company_id=$2 AND is_active=true RETURNING id,name,email,role',[req.params.id,req.user.company_id,name?.trim()||null,email?.trim()||null,role||null,hash]);
+ let x;const finalRole=role||current.rows[0].role;try{x=await query('UPDATE users SET name=COALESCE($3,name),email=COALESCE(lower($4),email),role=COALESCE($5,role),password_hash=COALESCE($6,password_hash),agent_area=CASE WHEN $8 THEN $7 ELSE agent_area END,agent_secondary_areas=CASE WHEN $10 THEN $9 ELSE agent_secondary_areas END WHERE id=$1 AND company_id=$2 AND is_active=true RETURNING id,name,email,role,agent_area,agent_secondary_areas',[req.params.id,req.user.company_id,name?.trim()||null,email?.trim()||null,role||null,hash,finalRole==='agent'?cleanAreaName(agent_area):null,agent_area!==undefined||finalRole!=='agent',finalRole==='agent'?cleanAreaList(agent_secondary_areas):[],agent_secondary_areas!==undefined||finalRole!=='agent'])}catch(e){if(e?.code!=='42703')throw e;if(cleanAreaName(agent_area))return res.status(409).json({error:'Falta correr scripts/agent-area-routing.sql en la base del CRM Zarko',code:'AGENT_AREA_SQL_PENDING'});x=await query('UPDATE users SET name=COALESCE($3,name),email=COALESCE(lower($4),email),role=COALESCE($5,role),password_hash=COALESCE($6,password_hash) WHERE id=$1 AND company_id=$2 AND is_active=true RETURNING id,name,email,role',[req.params.id,req.user.company_id,name?.trim()||null,email?.trim()||null,role||null,hash])}
  void notifyTelegram(req.user.company_id,'security_access','Usuario modificado: '+x.rows[0].name+' ('+x.rows[0].email+') · Rol: '+x.rows[0].role);res.json(x.rows[0]);
 }));
 app.delete('/api/users/:id',auth,owner,asyncRoute(async(req,res)=>{
@@ -864,8 +866,7 @@ app.put('/api/round-robin',auth,manager,asyncRoute(async(req,res)=>{
  res.json(r.rows[0]);
 }));
 app.get('/api/conversations/agents',auth,asyncRoute(async(req,res)=>{
- const r=await query("SELECT id,name,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name",[req.user.company_id]);
- res.json(r.rows);
+ res.json(await conversationAgentsRows(req.user,query));
 }));
 app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)=>{
  const assignee=req.body?.assignee_id;
@@ -874,7 +875,7 @@ app.patch('/api/conversations/:id/assign',auth,manager,asyncRoute(async(req,res)
   const u=await query('SELECT id FROM users WHERE id=$1 AND company_id=$2 AND is_active=true',[assignee,req.user.company_id]);
   if(!u.rowCount)return res.status(400).json({error:'Agent unavailable'});
  }
- const r=await query('UPDATE conversations SET assignee_id=$3,updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null]);
+ let r;try{const areaRow=assignee?await query('SELECT agent_area FROM users WHERE id=$1 AND company_id=$2',[assignee,req.user.company_id]):{rows:[]};r=await query('UPDATE conversations SET assignee_id=$3,assignment_area=$4,assignment_source=$5,assignment_reason=$6,assignment_confidence=NULL,assignment_manual=$7,assignment_updated_at=now(),updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null,assignee?(areaRow.rows[0]?.agent_area||null):null,assignee?'manual':'general_queue',assignee?'Asignación manual':'Sin responsable: cola general',Boolean(assignee)]);if(r.rowCount)await query('INSERT INTO public.crm_assignment_events(company_id,conversation_id,assignee_id,area,source,reason) VALUES($1,$2,$3,$4,$5,$6)',[req.user.company_id,req.params.id,assignee||null,assignee?(areaRow.rows[0]?.agent_area||null):null,assignee?'manual':'general_queue',assignee?'Asignación manual':'Sin responsable: cola general']).catch(()=>{})}catch(e){if(e?.code!=='42703'&&e?.code!=='42P01')throw e;r=await query('UPDATE conversations SET assignee_id=$3,updated_at=now() WHERE id=$1 AND company_id=$2 RETURNING *',[req.params.id,req.user.company_id,assignee||null])}
  if(!r.rowCount)return res.sendStatus(404);
  if(assignee){
   try{

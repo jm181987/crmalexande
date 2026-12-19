@@ -18,25 +18,45 @@ export async function conversationListRows(user, queryFn) {
   const key = tenantKey(user.company_id, isAgent(user) ? user.id : null, 'conv-list');
   return listCache.get(key, async () => {
     const args = isAgent(user) ? [user.company_id, user.id] : [user.company_id];
-    const r = await queryFn(
-      'SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,co.name AS company_name,' +
+    const base =
       '(SELECT body FROM messages m WHERE m.conversation_id=v.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_message,' +
       '(SELECT max(m.created_at) FROM messages m WHERE m.conversation_id=v.id) AS last_message_at ' +
       'FROM conversations v JOIN companies co ON co.id=v.company_id JOIN contacts c ON c.id=v.contact_id AND c.company_id=v.company_id ' +
-      'LEFT JOIN users u ON u.id=v.assignee_id WHERE v.company_id=$1' +
+      'LEFT JOIN users u ON u.id=v.assignee_id AND u.company_id=v.company_id WHERE v.company_id=$1' +
       (isAgent(user) ? ' AND v.assignee_id=$2' : '') +
-      ' ORDER BY v.updated_at DESC,v.id DESC LIMIT 200', args);
-    return r.rows;
+      ' ORDER BY v.updated_at DESC,v.id DESC LIMIT 200';
+    try {
+      // v.* carries assignment_area/source/reason/confidence once
+      // scripts/agent-area-routing.sql ran; assignee_area is the agent's
+      // registered area so the badge always names agent + area.
+      const r = await queryFn(
+        'SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,' +
+        'u.agent_area AS assignee_area,u.agent_secondary_areas AS assignee_secondary_areas,co.name AS company_name,' + base, args);
+      return r.rows;
+    } catch (error) {
+      if (error?.code !== '42703') throw error;
+      const r = await queryFn(
+        'SELECT v.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS assignee_name,co.name AS company_name,' + base, args);
+      return r.rows;
+    }
   });
 }
 
 export async function conversationAgentsRows(user, queryFn) {
   const key = tenantKey(user.company_id, null, 'conv-agents');
   return agentsCache.get(key, async () => {
-    const r = await queryFn(
-      "SELECT id,name,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name",
-      [user.company_id]);
-    return r.rows;
+    try {
+      const r = await queryFn(
+        "SELECT id,name,role,agent_area,agent_secondary_areas FROM users WHERE company_id=$1 AND is_active=true ORDER BY name",
+        [user.company_id]);
+      return r.rows;
+    } catch (error) {
+      if (error?.code !== '42703') throw error;
+      const r = await queryFn(
+        "SELECT id,name,role FROM users WHERE company_id=$1 AND is_active=true ORDER BY name",
+        [user.company_id]);
+      return r.rows;
+    }
   });
 }
 

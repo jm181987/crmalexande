@@ -1,6 +1,7 @@
 import {signedMediaPath,mediaAuthorized} from './media-access.js';
 import crypto from 'node:crypto';
 import {query,tenantContext} from './db.js';
+import {routeInboundByArea} from './agent-areas.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const cfg=()=>({url:(process.env.EVOLUTION_API_URL||'').replace(/\/$/,''),key:process.env.EVOLUTION_API_KEY,origin:(process.env.PUBLIC_APP_URL|| (process.env.VERCEL_PROJECT_PRODUCTION_URL?'https://'+process.env.VERCEL_PROJECT_PRODUCTION_URL:'')).replace(/\/$/,'')});
 const ready=e=>(e.url.startsWith('https://')||(process.env.EVOLUTION_ALLOW_INSECURE_HTTP==='true'&&/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$/.test(e.url)))&&Boolean(e.key);
@@ -245,7 +246,7 @@ export function registerEvolutionInstances(app,auth){
  }
  const direction=key.fromMe===true?'outbound':'inbound';
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[conv.rows[0].id,direction,mediaMarker?((mediaCaption?mediaCaption+'\n':'')+mediaMarker):String(body).slice(0,10000),external]);
- if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction})}
+ if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});if(direction==='inbound')await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:String(body)},query)}
  }res.sendStatus(200);
  }));
  const mediaTypes={'application/pdf':'document','image/jpeg':'image','image/png':'image','image/webp':'image','audio/mpeg':'audio','audio/ogg':'audio','audio/mp4':'audio','audio/webm':'audio','video/mp4':'video'};

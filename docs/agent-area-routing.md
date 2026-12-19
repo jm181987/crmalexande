@@ -1,0 +1,53 @@
+# Áreas por agente y asignación automática
+
+Cada usuario con rol **agente** representa un **área** (Ventas, Soporte,
+Cobranzas, o las que defina cada empresa). Cuando entra un mensaje, el CRM
+clasifica la conversación y la asigna al agente correcto de esa área, que
+queda identificado con badge **agente + área** en la lista y en el hilo.
+Los demás agentes ven que la conversación ya tiene dueño (los agentes solo
+ven sus conversaciones asignadas, como hasta ahora).
+
+## Activación
+
+1. Correr `scripts/agent-area-routing.sql` en la **base del CRM Zarko**
+   (la misma donde corrieron `knjpro.sql` / `knjpro-parity.sql`).
+   Es idempotente. Hasta correrlo, la función es un no-op: la asignación
+   manual y el round robin siguen funcionando igual.
+2. En **Conversaciones → Configurar áreas** (owner/manager): activar la
+   asignación automática, ajustar palabras clave por área y cargar el área
+   principal (y secundarias opcionales) de cada agente. También se puede
+   cargar el área al crear/editar un usuario en **Usuarios**.
+3. Vienen reglas sugeridas para Ventas / Soporte / Cobranzas en es/pt/en;
+   se guardan recién cuando el admin guarda el panel.
+
+## Cómo decide
+
+- Clasifica con las **palabras clave por área** de la empresa sobre los
+  últimos mensajes entrantes (sin acentos, frases pesan más).
+- Si el bot KNJ manda señal de routing en el webhook
+  (`routing: {area, confidence}`, o `area`/`department`/`intent`), se
+  combina con las palabras clave.
+- Solo asigna si la confianza supera el mínimo configurado (65% por
+  defecto). Entre agentes del área: primero área principal, después
+  secundaria; gana el de menos conversaciones abiertas.
+- Queda registrado el motivo (área, palabras detectadas, confianza) en la
+  conversación y en `crm_assignment_events`; el agente asignado recibe el
+  aviso de mensaje nuevo con su nombre y área.
+
+## Si no sabe
+
+- Sin confianza suficiente: **cola general** (sin responsable). Nunca
+  asigna al azar. Si el round robin ya había elegido a alguien, esa
+  elección automática se deshace y queda en cola general.
+- Área clara pero sin agente en esa área: queda en cola general con el
+  área y el motivo visibles para que un manager la tome o reasigne.
+- **La asignación manual siempre manda**: si un manager asigna a mano,
+  el routing automático no vuelve a tocar esa conversación. Desasignar a
+  mano la devuelve a la cola general y el bot puede volver a clasificarla.
+
+## Aislamiento
+
+Todo está filtrado por `company_id`: reglas, agentes y áreas son de cada
+empresa; un admin no puede cargar áreas a usuarios de otra empresa ni a
+owners/managers por este endpoint. No agrega polling nuevo: el badge viaja
+en la lista incremental existente de Conversaciones.
