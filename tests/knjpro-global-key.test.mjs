@@ -114,13 +114,15 @@ function harness() {
     webhookReady: cfg => !!cfg?.enabled && !!cfg?.webhook_secret});
   async function call(key, user, body = {}, query = {}) {
     const req = {user, body, query};
+    let finish;
     const res = {statusCode: 200, body: null,
       set() { return this; }, setHeader() { return this; },
       status(c) { this.statusCode = c; return this; },
-      json(b) { this.body = b; return this; },
-      type() { return this; }, send(b) { this.body = b; return this; }};
+      json(b) { this.body = b; finish?.(); return this; },
+      type() { return this; }, send(b) { this.body = b; finish?.(); return this; }};
     const handlers = routes[key];
     await new Promise((resolve, reject) => {
+      finish = resolve;
       let i = 0;
       const next = () => { const h = handlers[i++];
         if (!h) return resolve();
@@ -225,7 +227,7 @@ test('isolation: another CRM company cannot take Barão, operates only its own',
   assert.equal(h.settings.get('crm-a').bot_id, '4');
 });
 
-test('non-owner (agent/manager/support) cannot view or change KNJ config', async () => {
+test('non-owner (agent/manager/unverified support) cannot view or change KNJ config', async () => {
   const h = harness();
   await h.call('put /api/knjpro/config', ownerA,
     {confirm: true, api_token: GLOBAL, knj_company_id: '5', bot_id: '4',
