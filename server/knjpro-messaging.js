@@ -264,18 +264,27 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
     saved = await queryFn(
       `INSERT INTO messages(conversation_id,direction,body,external_id,knjpro_origin,created_at)
        VALUES($1,$2,$3,$4,$5,COALESCE($6::timestamptz,now()))
-       ON CONFLICT DO NOTHING RETURNING id`,
+       ON CONFLICT (external_id) WHERE external_id IS NOT NULL
+       DO UPDATE SET direction=EXCLUDED.direction,
+                     knjpro_origin=CASE
+                       WHEN messages.sender_id IS NOT NULL AND messages.knjpro_origin='human' THEN 'human'
+                       WHEN EXCLUDED.knjpro_origin IS NULL OR EXCLUDED.knjpro_origin='unknown'
+                         THEN COALESCE(messages.knjpro_origin,EXCLUDED.knjpro_origin)
+                       ELSE EXCLUDED.knjpro_origin END
+       RETURNING id,(xmax=0) AS inserted`,
       [identity.conversation_id, event.direction, event.body, external, event.origin || null, event.created_at || null]);
   } catch (e) {
     if (e?.code !== '42703') throw e;
     saved = await queryFn(
       `INSERT INTO messages(conversation_id,direction,body,external_id,created_at)
        VALUES($1,$2,$3,$4,COALESCE($5::timestamptz,now()))
-       ON CONFLICT DO NOTHING RETURNING id`,
+       ON CONFLICT (external_id) WHERE external_id IS NOT NULL
+       DO UPDATE SET direction=EXCLUDED.direction
+       RETURNING id,(xmax=0) AS inserted`,
       [identity.conversation_id, event.direction, event.body, external, event.created_at || null]);
   }
   if (event.status) await storeKnjproStatus(event, queryFn);
-  if (saved.rowCount) {
+  if (saved.rows[0]?.inserted ?? saved.rowCount > 0) {
     const unread = countUnread && event.direction === 'inbound' ? 1 : 0;
     // Live webhook events touch updated_at=now() so the thread stays at the
     // top of the inbox list even if KNJ's created_at lags; history sync
@@ -289,7 +298,7 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
       touchNow ? [identity.conversation_id, unread]
                : [identity.conversation_id, unread, event.created_at || null]);
   }
-  return {stored: Boolean(saved.rowCount), ...identity};
+  return {stored: Boolean(saved.rows[0]?.inserted ?? saved.rowCount > 0), ...identity};
 }
 
 export async function storeKnjproStatus(event, queryFn = query) {

@@ -447,7 +447,17 @@ export function normalizeKnjproWebhook(payload) {
   const contact = m.contact && typeof m.contact === 'object' ? m.contact
     : payload.contact && typeof payload.contact === 'object' ? payload.contact : {};
   const fromMe = m.from_me ?? m.fromMe ?? payload.from_me ?? payload.fromMe;
-  const direction = event === 'message.sent' || m.direction === 'outbound' || m.direction === 'outgoing' ||
+  // KNJ contract uses direction 'in'|'out' (webhook + history); accept every
+  // spelling, and let an explicit origin decide when direction is absent:
+  // bot/human are always outbound, contact always inbound. Without this,
+  // history sync stored bot/human replies as inbound customer messages and
+  // the whole thread rendered as the same person.
+  const rawDirection = String(m.direction ?? payload.direction ?? '').toLowerCase();
+  const rawOrigin = String(firstString(m.origin, payload?.origin) || '').toLowerCase();
+  const direction = event === 'message.sent' ||
+      ['out', 'outbound', 'outgoing', 'sent'].includes(rawDirection) ||
+      ['bot', 'human', 'ai', 'assistant', 'ia', 'followup', 'follow_up', 'follow-up',
+       'agent', 'crm', 'operator', 'manual', 'campaign', 'broadcast', 'reminder', 'appointment'].includes(rawOrigin) ||
       fromMe === true || fromMe === 'true' ? 'outbound' : 'inbound';
   // Direction-aware phone: for outbound, `from` is our own number, never the
   // contact; for inbound, `to` is our own number.
