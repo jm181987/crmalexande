@@ -190,15 +190,13 @@ También existe el endpoint privado `POST /api/internal/automation-run` para un 
 **Importante:** comprobar que las migraciones de la base de datos estén aplicadas, incluida `crm_automation_executions`, antes de habilitar el motor. Supervisar logs de Coolify tras activarlo.
 
 
-### Telegram — avisos privados del owner
+### Telegram — avisos de acceso de todos los usuarios
 
-En Coolify, configurá las variables **runtime** `TELEGRAM_BOT_TOKEN` (token nuevo generado en BotFather, nunca en el repositorio) y `TELEGRAM_CHAT_ID` (ID del chat destinatario; si se omite se usa el ID proporcionado durante la configuración inicial). Redeploy después de agregarlas. Ejecutá `npm run db:migrate` una vez para crear `public.crm_telegram_settings`.
+Cada acceso real a la plataforma Zarko (login exitoso, intento fallido e ingreso en modo soporte) se notifica a Telegram con usuario, email, empresa, rol, fecha/hora, IP y dispositivo, sin contraseñas ni tokens. El refresh de sesión no notifica; logins repetidos del mismo usuario/IP/dispositivo dentro de 60 s y fallos repetidos dentro de 5 min se suprimen contra spam. Si Telegram no está configurado, el login nunca se bloquea y el panel muestra el aviso.
 
-En **Configuración → Telegram** (solo owner) seleccioná y guardá los eventos `new_opportunity`, `security_access` y `new_contact`, activá los avisos y probá **Enviar mensaje de prueba**. Los avisos están desactivados por empresa hasta que un owner los habilite expresamente, para evitar filtraciones entre empresas. Los eventos de acceso incluyen inicios de sesión correctos y creación/modificación de usuarios; no incluyen contraseñas, tokens ni intentos fallidos sin identificación segura de empresa. El envío se realiza desde el servidor y los errores del proveedor no bloquean la operación comercial.
+Configuración en Coolify (variables **runtime**, redeploy después): `TELEGRAM_BOT_TOKEN` (token de BotFather, nunca en el repositorio) y `TELEGRAM_PLATFORM_CHAT_ID` (ID del grupo/chat global que recibe los accesos de **todos** los usuarios y empresas; `TELEGRAM_CHAT_ID` se acepta como nombre anterior de ese mismo destino global). No hay ningún chat hardcodeado.
 
-
-**Grupo Telegram editable:** el ID inicial de destino es `-5468425894`. El owner puede cambiarlo en Configuración → Telegram, guardar y luego enviar una prueba. La preferencia por empresa tiene prioridad sobre `TELEGRAM_CHAT_ID`; el token del bot continúa únicamente en variables de entorno. Ejecutá `npm run db:migrate` para incorporar la columna `chat_id` a instalaciones existentes.
-
+Además, cada empresa puede cargar su propio grupo en **Configuración → Telegram** (owner o admin global): activando «Alertas de seguridad y accesos» recibe también los accesos de sus usuarios en su grupo, sin mezclar empresas. Contactos/oportunidades solo van al grupo propio de la empresa. Ejecutá `npm run db:migrate` una vez para `public.crm_telegram_settings`.
 
 ### Lista de espera de inventario por WhatsApp
 
