@@ -52,6 +52,9 @@ function noticeDb(row) {
     if (s.includes('crm_contact_consents')) {
       return {rowCount: 1, rows: [{opted_in: true}]};
     }
+    if (s.includes('crm_agent_area_rules')) {
+      return {rowCount: 1, rows: [{area_name: 'Bazar'}]};
+    }
     throw new Error('unexpected SQL: ' + s.slice(0, 100));
   };
   return {sent, queries, queryFn,
@@ -137,10 +140,14 @@ function knjDb(users) {
       return {rowCount: 1, rows: [{enabled: true, min_confidence: 0.65}]};
     }
     if (s.includes('crm_agent_area_rules') && s.includes('SELECT')) {
-      return {rowCount: DEFAULT_AREA_RULES.length, rows: DEFAULT_AREA_RULES};
+      // Bazar was created+activated by the user in Configurar áreas.
+      const rows = [...DEFAULT_AREA_RULES,
+        {area: 'Bazar', area_name: 'Bazar', enabled: true, priority: 10,
+         keywords: ['bazar']}];
+      return {rowCount: rows.length, rows};
     }
     if (s.includes('INSERT INTO public.crm_agent_area_rules')) {
-      return {rowCount: 1, rows: []};
+      throw new Error('bot routing must never create an area');
     }
     if (s.includes('FROM users u')) {
       const rows = state.users.filter(u => u.company_id === params[0])

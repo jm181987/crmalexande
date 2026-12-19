@@ -6,6 +6,8 @@ import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
   encryptKnjproValue as encryptToken, decryptKnjproValue, syncKnjproHistory
 } from './knjpro-messaging.js';
+import {readRoutingDirectory} from './agent-areas.js';
+import {syncRoutingAgentsToKnj} from './knj-routing-sync.js';
 
 // Optional KNJ BOT CLOUD provider (admin + messaging). Disabled by default
 // (KNJPRO_ENABLED=true required). Per-company config in crm_knjpro_settings
@@ -38,6 +40,8 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
   const serverEnabled = deps.serverEnabled || knjproServerEnabled;
   const syncHistory = deps.syncHistory || syncKnjproHistory;
   const messagingReady = deps.messagingReady || knjproMessagingReady;
+  const syncRoutingAgents = deps.syncRoutingAgents ||
+    ((companyId, syncDeps) => syncRoutingAgentsToKnj(companyId, queryFn, syncDeps));
   const webhookReady = deps.webhookReady || knjproWebhookReady;
   const isPlatformAdmin = deps.isPlatformAdmin || (async userId => {
     const r = await queryFn(
@@ -409,7 +413,18 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     const webhookDone = webhookAuto
       ? ['registered', 'already_registered'].includes(webhookAuto.status)
       : !!(webhookUrl && webhookSecret);
+    // Saving the KNJ config syncs ONLY this company's active
+    // user-created areas to the bot (routing_agents), so a newly
+    // selected bot (e.g. Barão) never transfers to invented/inactive
+    // areas. Failure is reported, never undoes the saved config.
+    let routingSync = null;
+    if (v.enabled && effectiveToken && v.bot_id) {
+      routingSync = await syncRoutingAgents(req.user.company_id, {
+        token: effectiveToken, botId: String(v.bot_id), enabled: true,
+        createClient});
+    }
     res.json({saved: true, history_sync: historySync, webhook_auto: webhookAuto,
+      knj_routing_sync: routingSync,
       webhook_pending: !webhookDone, server_enabled: serverEnabled(), enabled: v.enabled,
       configured: !!encrypted, webhook_configured: webhookDone || !!webhookSecret,
       knj_company_id: v.knj_company_id, bot_id: v.bot_id, instance_id: v.instance_id,
@@ -473,7 +488,36 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     const patch = validateSettingsPatch(req.body.settings);
     const c = await configured(req, res); if (!c) return;
     if (!NUM.test(c.bot_id || '')) return res.status(503).json({error: 'KNJ sin configurar: falta el ID del bot', code: 'knjpro_not_configured'});
-    res.json(await c.client.updateSettings(c.bot_id, patch));
+    // Every KNJ settings save re-syncs routing_agents from the CRM:
+    // only active areas created by the user in THIS company, with
+    // their real responsible. Any client-sent list is replaced, and
+    // deactivated/deleted areas leave the bot on this save.
+    let routingSync = null;
+    try {
+      const directory = await readRoutingDirectory(req.user.company_id, queryFn);
+      patch.conversation_settings = {...(patch.conversation_settings || {}),
+        routing_areas: directory.routing_areas,
+        routing_agents: directory.routing_agents};
+      routingSync = {status: 'synced', areas: directory.routing_areas,
+        routing_areas: directory.routing_areas};
+    } catch (e) {
+      routingSync = {status: 'error',
+        error: e?.code || e?.message || 'knj_routing_sync_failed'};
+      if (patch.conversation_settings) {
+        delete patch.conversation_settings.routing_agents;
+        delete patch.conversation_settings.routing_areas;
+        if (!Object.keys(patch.conversation_settings).length) {
+          delete patch.conversation_settings;
+        }
+        if (!Object.keys(patch).length) {
+          return res.status(502).json({
+            error: 'No se pudieron sincronizar las áreas activas a KNJ',
+            code: 'knj_routing_sync_failed', knj_routing_sync: routingSync});
+        }
+      }
+    }
+    const remote = await c.client.updateSettings(c.bot_id, patch);
+    res.json({...remote, knj_routing_sync: routingSync});
   });
   route('post', '/actions', async (req, res) => {
     const c = await configured(req, res); if (!c) return;

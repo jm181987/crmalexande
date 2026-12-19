@@ -184,6 +184,53 @@ export function validateSettingsPatch(body){
       if(cs[k]!==undefined){if(typeof cs[k]!=='boolean')throw new TypeError('Invalid '+k);clean[k]=cs[k]}
     for(const [k,min,max] of [['followupHours',1,720],['batchSeconds',0,60],['voiceSpeed',0.5,2]])
       if(cs[k]!==undefined){if(typeof cs[k]!=='number'||cs[k]<min||cs[k]>max)throw new TypeError('Invalid '+k);clean[k]=cs[k]}
+    // routing_areas: ACTIVE area names created by the user in
+    // Configurar áreas for this company (knj-bot-cloud PR #46). The
+    // admin route replaces any client-sent list with that company's
+    // list, so Barão's bot only ever receives Barão's areas.
+    if(cs.routing_areas!==undefined){
+      if(!Array.isArray(cs.routing_areas)||cs.routing_areas.length>50)
+        throw new TypeError('Invalid routing_areas');
+      const seenAreas=new Set(),areas=[];
+      for(const entry of cs.routing_areas){
+        if(typeof entry!=='string')throw new TypeError('Invalid routing_areas');
+        const area=entry.replace(/\s+/g,' ').trim().slice(0,60);
+        if(!area)throw new TypeError('Invalid routing_areas');
+        const key=area.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+        if(seenAreas.has(key))continue;
+        seenAreas.add(key);areas.push(area);
+      }
+      clean.routing_areas=areas;
+    }
+    // routing_agents: CRM-informed responsible per ACTIVE user-created
+    // area ([{area,agent_name,agent_id?}], max 50). The admin route
+    // always replaces any client-sent list with the CRM's active areas
+    // for that company, so an invented/inactive area can never be
+    // pushed to the bot from here.
+    if(cs.routing_agents!==undefined){
+      if(!Array.isArray(cs.routing_agents)||cs.routing_agents.length>50)
+        throw new TypeError('Invalid routing_agents');
+      const seen=new Set(),list=[];
+      for(const entry of cs.routing_agents){
+        if(!entry||typeof entry!=='object'||Array.isArray(entry)||
+           Object.keys(entry).some(k=>!['area','agent_name','agent_id'].includes(k)))
+          throw new TypeError('Invalid routing_agents');
+        const area=typeof entry.area==='string'
+          ? entry.area.replace(/\s+/g,' ').trim().slice(0,60) : '';
+        const agentName=typeof entry.agent_name==='string'
+          ? entry.agent_name.replace(/\s+/g,' ').trim().slice(0,80) : '';
+        const agentId=entry.agent_id===undefined||entry.agent_id===null
+          ? null : String(entry.agent_id).trim().slice(0,64);
+        if(!area||!agentName||(entry.agent_id!==undefined&&
+           entry.agent_id!==null&&!agentId))
+          throw new TypeError('Invalid routing_agents');
+        const key=area.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+        if(seen.has(key))continue;
+        seen.add(key);
+        list.push({area,agent_name:agentName,...(agentId?{agent_id:agentId}:{})});
+      }
+      clean.routing_agents=list;
+    }
     out.conversation_settings=clean;
   }
   if(!Object.keys(out).length)throw new TypeError('No valid settings');

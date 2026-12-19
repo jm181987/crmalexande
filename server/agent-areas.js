@@ -5,8 +5,17 @@
 // queue (unassigned) — never assigned at random. A confident (>=65%) area
 // always gets a responsible: the area agent, else the least-loaded active
 // agent, else owner/manager — never stuck in queue for a missing area load.
-// The sector named by the attending bot's own reply (e.g. Bazar) is the
-// truth and overrides generic inbound keywords (comprar -> Ventas).
+// ONLY areas the user created and left active in Configurar áreas for
+// THIS company are valid routing targets (Barão and Zarko lists never
+// mix). A bot/AI (KNJ, BuilderBot, Evolution, any provider) naming an
+// unregistered or inactive area (e.g. «cosméticos» in Barão) never
+// creates it and never assigns to it: the attempt is recorded as
+// «área no registrada/inactiva: X», classification is re-evaluated
+// against the valid areas, and with none >=65% the chat stays in the
+// general queue with that reason. Bazar/Electrónicos assign only when
+// created and active. The sector named by the attending bot's own reply
+// overrides generic inbound keywords (comprar -> Ventas) only when it is
+// one of those valid areas.
 // Manual assignment always
 // wins (assignment_manual). Everything is scoped by company_id and the
 // feature degrades to a no-op until scripts/agent-area-routing.sql runs
@@ -102,18 +111,33 @@ const BOT_AREA_STOP = new Set(('para que te se con por donde cuando como quien '
   'pra com pelo pela pelos pelas do da dos das em no na nos nas ao aos ' +
   'the to for you your will can and or of in on').split(' '));
 
-// The sector the attending bot names in its own reply is the truth, for
-// ANY area: a registered company area mentioned by name, or an explicit
-// "sector/área/derivo a X" naming a new one (Bazar, Juguetería, ...),
-// which then becomes selectable in Configurar áreas. Returns area or null.
-export function extractBotNamedArea(botText = '', rules = []) {
+// The sector the attending bot names in its own reply mandates over
+// generic inbound keywords ONLY when it is an active area the user
+// created for this company. Naming a new/inactive sector (cosméticos,
+// Librería, ...) never creates it: it is reported as rejected so the
+// caller can record «área no registrada/inactiva: X» and re-evaluate
+// against the valid areas.
+export const activeAreaRules = (rules = []) => (rules || []).filter(
+  r => r && r.enabled !== false && cleanAreaName(r.area ?? r.area_name));
+
+export const activeAreaNames = (rules = []) => [...new Map(
+  activeAreaRules(rules)
+    .map(r => cleanAreaName(r.area ?? r.area_name))
+    .map(name => [areaKey(name), name])).values()];
+
+export const canonicalActiveArea = (value, rules = []) => {
+  const name = cleanAreaName(value);
+  if (!name) return null;
+  return activeAreaNames(rules).find(n => areaKey(n) === areaKey(name)) || null;
+};
+
+export const rejectedAreaReason = area =>
+  'área no registrada/inactiva: ' + cleanAreaName(area);
+
+function botNamedAreaCandidate(botText = '', rules = []) {
   const raw = String(botText || '').trim();
   if (!raw) return null;
-  const registered = [...new Map((rules || [])
-    .map(r => cleanAreaName(r?.area ?? r?.area_name)).filter(Boolean)
-    .map(name => [areaKey(name), name])).values()];
-  const canonical = name => registered.find(n => areaKey(n) === areaKey(name)) ||
-    (name ? name.charAt(0).toUpperCase() + name.slice(1) : null);
+  const registered = activeAreaNames(rules);
   // 1) Explicit naming: sector/área/departamento/equipo/responsable de X,
   //    derivo/transfiero/paso/encamino ... a/al/con X (es/pt/en).
   const explicit =
@@ -126,19 +150,17 @@ export function extractBotNamedArea(botText = '', rules = []) {
       if (BOT_AREA_STOP.has(normalizeAreaText(word))) break;
       kept.push(word);
     }
-    // A captured registered name wins whole; otherwise trim trailing
-    // filler already handled by stopwords, keep up to 3 words.
     for (let n = kept.length; n >= 1; n--) {
       const candidate = kept.slice(0, n).join(' ');
       const match = registered.find(name => areaKey(name) === areaKey(candidate));
-      if (match) return match;
+      if (match) return {area: match, valid: true};
     }
     if (kept.length && !['sector','setor','area','departamento','equipo',
         'equipe','responsable'].includes(normalizeAreaText(kept[0]))) {
-      return canonical(cleanAreaName(kept.join(' ')));
+      return {area: cleanAreaName(kept.join(' ')), valid: false};
     }
   }
-  // 2) Any registered company area named in the reply (last mention is
+  // 2) Any active company area named in the reply (last mention is
   //    the bot's final word on the sector).
   const haystack = ' ' + normalizeAreaText(raw) + ' ';
   let best = null;
@@ -150,7 +172,20 @@ export function extractBotNamedArea(botText = '', rules = []) {
       best = {name, at};
     }
   }
-  return best?.name || null;
+  return best ? {area: best.name, valid: true} : null;
+}
+
+// Valid (active, user-created) area named by the bot, or null.
+export function extractBotNamedArea(botText = '', rules = []) {
+  const candidate = botNamedAreaCandidate(botText, rules);
+  return candidate?.valid ? candidate.area : null;
+}
+
+// Area the bot tried to transfer to that is NOT active/registered in
+// this company, or null. Never creates or assigns it.
+export function extractRejectedBotArea(botText = '', rules = []) {
+  const candidate = botNamedAreaCandidate(botText, rules);
+  return candidate && !candidate.valid ? candidate.area : null;
 }
 
 // Pure classifier. rules: [{area, keywords, enabled, priority}].
@@ -158,10 +193,10 @@ export function extractBotNamedArea(botText = '', rules = []) {
 // botText: the attending bot's reply; the sector it names mandates over
 // generic inbound keywords. Returns {area, confidence, matched, source}.
 export function classifyConversation({text = '', rules = [], signal = null, botText = ''} = {}) {
+  const validRules = activeAreaRules(rules);
   const haystack = ' ' + normalizeAreaText(text) + ' ';
   const scored = [];
-  for (const rule of rules || []) {
-    if (!rule || rule.enabled === false) continue;
+  for (const rule of validRules) {
     const area = cleanAreaName(rule.area ?? rule.area_name);
     if (!area) continue;
     const matched = [];
@@ -196,30 +231,57 @@ export function classifyConversation({text = '', rules = [], signal = null, botT
     signal?.confidence === '' ? NaN : Number(signal.confidence);
   const signalConfidence = Number.isFinite(rawConf)
     ? Math.min(0.99, Math.max(0, rawConf > 1 ? rawConf / 100 : rawConf)) : 0.8;
+  // Invalid transfer attempts (unregistered/inactive in THIS company)
+  // are recorded and ignored, never created: classification falls back
+  // to the valid areas (keywords below) or to the general queue.
+  const rejected = [];
+  const noteRejected = name => {
+    if (name && !rejected.some(r => areaKey(r) === areaKey(name))) {
+      rejected.push(name);
+    }
+  };
+  noteRejected(extractRejectedBotArea(botText, validRules));
+  const validSignalArea = signalArea
+    ? canonicalActiveArea(signalArea, validRules) : null;
+  if (signalArea && !validSignalArea) noteRejected(signalArea);
+  const withRejected = decision => {
+    if (!rejected.length) return decision;
+    const rejected_area = rejected[0];
+    const rejected_reason = rejectedAreaReason(rejected_area);
+    if (!decision) {
+      return {area: rejected_area, confidence: 0, matched: [],
+        source: 'rejected_area', rejected_area, rejected_reason,
+        detail: rejected_reason};
+    }
+    return {...decision, rejected_area, rejected_reason};
+  };
   // The bot-named sector mandates over generic keywords (comprar ->
-  // Ventas must not bury the Bazar the bot already named), for every area.
-  const botArea = extractBotNamedArea(botText, rules);
+  // Ventas must not bury the Bazar the bot already named) when Bazar is
+  // an active area created by the user in this company.
+  const botArea = extractBotNamedArea(botText, validRules);
   if (botArea) {
-    const sameSignal = signalArea && areaKey(signalArea) === areaKey(botArea);
-    return {area: botArea,
+    const sameSignal = validSignalArea &&
+      areaKey(validSignalArea) === areaKey(botArea);
+    return withRejected({area: botArea,
       confidence: sameSignal && Number.isFinite(rawConf) && signalConfidence >= AREA_MIN_CONFIDENCE
         ? signalConfidence : 0.9,
       matched: [], source: 'bot_reply',
-      detail: 'respuesta del bot nombra el sector ' + botArea};
+      detail: 'respuesta del bot nombra el sector ' + botArea});
   }
-  if (signalArea) {
-    // A bot routing signal likewise mandates its area over keywords; its
-    // own confidence still decides >=65% vs queue-with-reason.
-    if (best && areaKey(best.area) === areaKey(signalArea)) {
+  if (validSignalArea) {
+    // A bot routing signal likewise mandates its area over keywords when
+    // that area is active/registered; its own confidence still decides
+    // >=65% vs queue-with-reason.
+    if (best && areaKey(best.area) === areaKey(validSignalArea)) {
       best = {area: best.area,
         confidence: Math.max(best.confidence, signalConfidence),
         matched: best.matched, source: 'keywords+bot'};
     } else {
-      best = {area: signalArea, confidence: signalConfidence,
+      best = {area: validSignalArea, confidence: signalConfidence,
         matched: [], source: 'bot'};
     }
   }
-  return best;
+  return withRejected(best);
 }
 
 // Primary-area agents first, then secondary; least open conversations wins,
@@ -369,6 +431,23 @@ export async function maybeSendDerivationNotice(
         attention_mode: 'ai', assignment_updated_at: null, contact_id: null};
     }
     if (!row) return {sent: false, reason: 'not_found'};
+    // Never announce a transfer to an area that is not active/created
+    // in this company (stale assignment from before the rule, or an
+    // area deactivated/deleted after assignment).
+    try {
+      const valid = await queryFn(
+        `SELECT area_name FROM public.crm_agent_area_rules
+          WHERE company_id=$1 AND enabled=true`, [companyId]);
+      const areaToCheck = row.assignment_area || routing?.area || null;
+      if (areaToCheck && !valid.rows.some(r =>
+          areaKey(r.area_name) === areaKey(areaToCheck))) {
+        return {sent: false, reason: 'area_not_registered',
+          rejected_area: areaToCheck,
+          rejected_reason: rejectedAreaReason(areaToCheck)};
+      }
+    } catch (e) {
+      if (!missingSchema(e)) throw e;
+    }
     const agentName = row.assignee_name ||
       (routing?.routed && String(routing.agent_id) === String(row.assignee_id)
         ? routing.agent_name : null);
@@ -444,7 +523,7 @@ async function loadAreaRouting(companyId, queryFn) {
     queryFn(
       `SELECT area_name AS area,keywords,enabled,priority
          FROM public.crm_agent_area_rules
-        WHERE company_id=$1 AND enabled=true ORDER BY priority DESC,area_name`,
+        WHERE company_id=$1 ORDER BY priority DESC,area_name`,
       [companyId]),
     queryFn(
       `SELECT u.id,u.name,u.role,u.is_active,u.agent_area,u.agent_secondary_areas,
@@ -460,7 +539,11 @@ async function loadAreaRouting(companyId, queryFn) {
     // Confirmed rule: >=65% passes to the corresponding responsible.
     // A stale/configured DB value must never move this threshold.
     minConfidence: AREA_MIN_CONFIDENCE,
-    rules: rules.rows, agents: agents.rows};
+    // Valid routing targets: only active areas created by the user in
+    // this company. Inactive rows stay visible in allRules so a bot
+    // attempt against them is rejected, never reactivated/created.
+    rules: activeAreaRules(rules.rows), allRules: rules.rows,
+    agents: agents.rows};
 }
 
 export async function routeConversationByArea(
@@ -496,14 +579,21 @@ export async function routeConversationByArea(
     const decision = latestDecision && latestDecision.confidence >= minConfidence
       ? latestDecision
       : classifyConversation({text: context, rules: routing.rules, signal, botText});
-    const confident = decision && decision.confidence >= minConfidence;
-    const decisionReason = decision
+    const confident = decision && decision.confidence >= minConfidence &&
+      !decision.rejected_area ||
+      (decision && decision.confidence >= minConfidence &&
+       areaKey(decision.area) !== areaKey(decision.rejected_area));
+    const rejectedNote = decision?.rejected_reason
+      ? ' · ' + decision.rejected_reason + ' (ignorada)' : '';
+    const decisionReason = decision && !decision.rejected_area ||
+        (decision?.rejected_area &&
+         areaKey(decision.area) !== areaKey(decision.rejected_area))
       ? (decision.detail
           ? 'Área ' + decision.area + ' · ' + decision.detail
           : decision.matched?.length
             ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
-            : 'Área ' + decision.area + ' · señal del bot')
-      : 'Sin área clara';
+            : 'Área ' + decision.area + ' · señal del bot') + rejectedNote
+      : decision?.rejected_reason || 'Sin área clara';
 
     if (!routing.enabled) {
       // Diagnosis must not vanish: the bot may calculate 92% while CRM
@@ -533,10 +623,25 @@ export async function routeConversationByArea(
     }
 
     if (!confident) {
-      // No confident area: general queue. Only undo an automatic round-robin
-      // pick; an existing human-chosen owner is never silently removed, and
-      // a previously routed conversation keeps its agent on vague follow-ups.
-      if (current.assignment_source === 'round_robin' && current.assignee_id) {
+      // No confident VALID area: general queue. A rejected bot attempt
+      // (unregistered/inactive area) is the visible reason. Only undo
+      // automatic picks: round-robin, or an automatic assignment to an
+      // area that is no longer active/registered in this company. An
+      // existing human-chosen owner is never silently removed, and a
+      // previously routed conversation keeps its agent on vague
+      // follow-ups while its area stays valid.
+      const queueReason = decision?.rejected_reason
+        ? decision.rejected_reason + ' · cola general'
+        : decision && decision.confidence > 0
+          ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general'
+          : 'Sin área clara: cola general';
+      const validKeys = new Set(activeAreaNames(routing.rules).map(areaKey));
+      const staleInvalidArea = current.assignee_id &&
+        ['area', 'area_fallback'].includes(current.assignment_source) &&
+        current.assignment_area &&
+        !validKeys.has(areaKey(current.assignment_area));
+      if ((current.assignment_source === 'round_robin' && current.assignee_id) ||
+          staleInvalidArea) {
         await queryFn(
           `UPDATE conversations
               SET assignee_id=NULL,assignment_area=NULL,
@@ -544,41 +649,59 @@ export async function routeConversationByArea(
                   assignment_reason=$3,assignment_confidence=$4,
                   assignment_updated_at=now(),updated_at=now()
             WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
-          [conversationId, companyId,
-           (decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general'),
-           decision?.confidence ?? null]);
+          [conversationId, companyId, queueReason,
+           decision?.rejected_area ? null : decision?.confidence ?? null]);
         await recordEvent(queryFn, companyId, conversationId, null, null,
-          'general_queue', decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general',
-          decision?.confidence ?? null);
-        return {routed: false, reason: 'general_queue', decision};
+          'general_queue', queueReason,
+          decision?.rejected_area ? null : decision?.confidence ?? null);
+        return {routed: false, reason: 'general_queue', decision,
+          ...(decision?.rejected_area
+            ? {rejected_area: decision.rejected_area,
+               rejected_reason: decision.rejected_reason} : {})};
       }
       if (!current.assignee_id &&
-          [null, undefined, 'general_queue'].includes(current.assignment_source)) {
+          [null, undefined, 'general_queue', 'area_unassigned'].includes(current.assignment_source)) {
         await queryFn(
           `UPDATE conversations
               SET assignment_area=NULL,assignment_source='general_queue',
                   assignment_reason=$3,assignment_confidence=$4,
                   assignment_updated_at=now(),updated_at=now()
             WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
-          [conversationId, companyId, decision ? 'Coincidencia ' + Math.round(decision.confidence * 100) + '% < 65%: cola general' : 'Sin área clara: cola general',
-           decision?.confidence ?? null]);
+          [conversationId, companyId, queueReason,
+           decision?.rejected_area ? null : decision?.confidence ?? null]);
+        if (decision?.rejected_area &&
+            current.assignment_reason !== queueReason) {
+          await recordEvent(queryFn, companyId, conversationId, null, null,
+            'general_queue', queueReason, null);
+        }
       }
-      return {routed: false, reason: 'general_queue', decision};
+      return {routed: false, reason: 'general_queue', decision,
+        ...(decision?.rejected_area
+          ? {rejected_area: decision.rejected_area,
+             rejected_reason: decision.rejected_reason} : {})};
     }
 
-    // A confident bot sector (e.g. TV -> Electrónicos) becomes a real,
-    // selectable company area when it does not exist yet. Assignment then
-    // proceeds normally; with no agent in that area the fallback
-    // responsible below takes it, never denying the transfer.
-    if (!routing.rules.some(r => areaKey(r.area ?? r.area_name) === areaKey(decision.area))) {
-      const keywords = decision.matched?.length ? decision.matched : [decision.area];
-      await queryFn(
-        `INSERT INTO public.crm_agent_area_rules
-           (company_id,area_key,area_name,keywords,enabled,priority)
-         VALUES($1,$2,$3,$4,true,10)
-         ON CONFLICT(company_id,area_key) DO NOTHING`,
-        [companyId, areaKey(decision.area), decision.area, keywords]);
-      routing.rules.push({area: decision.area, keywords, enabled: true, priority: 10});
+    // Confident area is guaranteed active/registered in this company
+    // by classifyConversation; it is NEVER created here. (Defensive:
+    // a preloaded/foreign decision naming an invalid area queues with
+    // the rejected reason instead of assigning or creating it.)
+    if (!canonicalActiveArea(decision.area, routing.rules)) {
+      const queueReason = rejectedAreaReason(decision.area) + ' · cola general';
+      if (!current.assignee_id || current.assignment_source === 'round_robin') {
+        await queryFn(
+          `UPDATE conversations
+              SET assignee_id=NULL,assignment_area=NULL,
+                  assignment_source='general_queue',
+                  assignment_reason=$3,assignment_confidence=NULL,
+                  assignment_updated_at=now(),updated_at=now()
+            WHERE id=$1 AND company_id=$2 AND assignment_manual=false`,
+          [conversationId, companyId, queueReason]);
+        await recordEvent(queryFn, companyId, conversationId, null, null,
+          'general_queue', queueReason, null);
+      }
+      return {routed: false, reason: 'general_queue', decision,
+        rejected_area: decision.area,
+        rejected_reason: rejectedAreaReason(decision.area)};
     }
     let agent = chooseAreaAgent(routing.agents, decision.area);
     let fallback = false;
@@ -605,14 +728,14 @@ export async function routeConversationByArea(
       fallback = Boolean(agent);
     }
     const pct = Math.round(decision.confidence * 100) + '%';
-    const reason = fallback
+    const reason = (fallback
       ? decision.area + ' ' + pct + ' · sin agente del área, asignado a ' +
         (agent.name || 'responsable') + ' por disponibilidad'
       : decision.detail
         ? 'Área ' + decision.area + ' · ' + pct + ' · ' + decision.detail
         : decision.matched.length
           ? 'Área ' + decision.area + ' · ' + decision.matched.join(', ')
-          : 'Área ' + decision.area + ' · señal del bot';
+          : 'Área ' + decision.area + ' · señal del bot') + rejectedNote;
     if (!agent) {
       // Only when the company has no active agent/owner/manager at all.
       const clear = ['round_robin', 'area', 'area_fallback', 'area_unassigned',
@@ -656,6 +779,9 @@ export async function routeConversationByArea(
         reason, decision.confidence);
     }
     return {routed: true, agent_id: agent.id, agent_name: agent.name,
+      ...(decision.rejected_area
+        ? {rejected_area: decision.rejected_area,
+           rejected_reason: decision.rejected_reason} : {}),
       agent_display_name: agentDisplayName(agent.name),
       derivation_message: derivationMessage(agent.name, decision.area),
       area: decision.area, confidence: decision.confidence, reason,
@@ -828,7 +954,11 @@ export async function rerouteQueuedAreaConversations(companyId, queryFn) {
         AND ((v.assignee_id IS NULL AND
               (v.assignment_source IS NULL OR
                v.assignment_source IN ('general_queue','area_unassigned')))
-             OR v.assignment_source='area_fallback')
+             OR v.assignment_source='area_fallback'
+             OR (v.assignment_source='area' AND v.assignment_area IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM public.crm_agent_area_rules r
+                   WHERE r.company_id=v.company_id AND r.enabled=true
+                     AND lower(r.area_name)=lower(v.assignment_area))))
       ORDER BY v.updated_at DESC LIMIT 200`, [companyId]);
   const items = queued.rows.map(row => ({
     conversationId: row.id,
@@ -883,13 +1013,76 @@ export async function saveAgentAreaConfig(companyId, config, queryFn) {
   return {...saved, routing, ...(routingError ? {routing_error: routingError} : {})};
 }
 
+// Directory the CRM informs to KNJ (conversation_settings.routing_agents
+// = [{area,agent_name,agent_id}]): ONLY active areas created by the user
+// in this company, each with its real responsible (primary agent first,
+// then secondary; least loaded/name breaks ties via chooseAreaAgent).
+// Deactivating or deleting an area removes it from this list, so the
+// next sync takes it out of the bot. An active area with no agent
+// loaded cannot be informed (KNJ requires a real agent_name and a name
+// is never invented); it still assigns in the CRM via the fallback
+// responsible, it just is not named by the bot.
+export function buildRoutingAgents(rules = [], agents = []) {
+  const out = [];
+  for (const area of activeAreaNames(rules)) {
+    const agent = chooseAreaAgent(agents, area);
+    const agentName = String(agent?.name || '').trim().replace(/\s+/g, ' ');
+    if (!agent || !agentName || !/\p{L}/u.test(agentName)) continue;
+    out.push({area, agent_name: agentName.slice(0, 80),
+      ...(agent.id !== null && agent.id !== undefined && String(agent.id)
+        ? {agent_id: String(agent.id).slice(0, 64)} : {})});
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+// Active areas + agents of ONE company -> routing directory for its
+// KNJ bot: routing_areas = every active area name the user created in
+// Configurar áreas for THIS company (e.g. the areas created in Zarko
+// CRM under the Barão company go to Barão's bot, never the areas of
+// the Zarko CRM company), routing_agents = the subset with a real
+// responsible loaded. Missing area SQL means no user-created areas:
+// empty directory (the bot must not keep stale/invented areas), never
+// an error for sync. Every query is filtered by company_id.
+export async function readRoutingDirectory(companyId, queryFn) {
+  try {
+    const [rules, agents] = await Promise.all([
+      queryFn(`SELECT area_name AS area,keywords,enabled,priority
+                 FROM public.crm_agent_area_rules
+                WHERE company_id=$1 AND enabled=true
+                ORDER BY priority DESC,area_name`, [companyId]),
+      queryFn(`SELECT id,name,role,is_active,agent_area,agent_secondary_areas
+                 FROM users
+                WHERE company_id=$1 AND role='agent' AND is_active=true
+                ORDER BY name`, [companyId])
+    ]);
+    return {routing_areas: activeAreaNames(rules.rows),
+      routing_agents: buildRoutingAgents(rules.rows, agents.rows)};
+  } catch (error) {
+    if (missingSchema(error)) return {routing_areas: [], routing_agents: []};
+    throw error;
+  }
+}
+
+export async function readRoutingAgents(companyId, queryFn) {
+  return (await readRoutingDirectory(companyId, queryFn)).routing_agents;
+}
+
+export async function readActiveAreaNames(companyId, queryFn) {
+  return (await readRoutingDirectory(companyId, queryFn)).routing_areas;
+}
+
 // Configuration endpoints. Registered from server/index.js with its
 // auth/manager middleware so session rules stay in one place.
 // Read: any member of the company — an agent sees the areas and his own
 // assignment (read-only, agents list filtered to himself) instead of
 // «Forbidden». Write stays owner/manager. Everything is scoped to
 // req.user.company_id, so a Barão agent never sees Zarko areas.
-export function registerAgentAreaRoutes(app, {auth, manager, query, asyncRoute}) {
+export function registerAgentAreaRoutes(app, {auth, manager, query, asyncRoute, syncRoutingAgents}) {
+  const syncToKnj = syncRoutingAgents || (async companyId => {
+    const mod = await import('./knj-routing-sync.js');
+    return mod.syncRoutingAgentsToKnj(companyId, query);
+  });
   app.get('/api/agent-areas', auth, asyncRoute(async (req, res) => {
     const config = await readAgentAreaConfig(req.user.company_id, query);
     if (req.user.role === 'agent') {
@@ -902,7 +1095,18 @@ export function registerAgentAreaRoutes(app, {auth, manager, query, asyncRoute})
     const config = validateAgentAreaConfig(req.body);
     if (config.error) return res.status(400).json({error: config.error});
     try {
-      res.json(await saveAgentAreaConfig(req.user.company_id, config, query));
+      const saved = await saveAgentAreaConfig(req.user.company_id, config, query);
+      // Saving Configurar áreas syncs ONLY the active user-created
+      // areas to the company's KNJ bot (routing_agents): deactivating
+      // or deleting an area takes it out of the bot. A sync failure
+      // never undoes the saved areas; it is reported visibly.
+      let knjRoutingSync = null;
+      try { knjRoutingSync = await syncToKnj(req.user.company_id); }
+      catch (e) {
+        knjRoutingSync = {status: 'error',
+          error: e?.code || e?.message || 'knj_routing_sync_failed'};
+      }
+      res.json({...saved, knj_routing_sync: knjRoutingSync});
     } catch (error) {
       if (missingSchema(error)) {
         return res.status(409).json({error:
