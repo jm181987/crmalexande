@@ -1518,3 +1518,23 @@ body,#root{width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .agent-area-chip.active{background:#2563eb;border-color:#2563eb;color:#fff}
 .agent-area-chip:disabled{opacity:.45;cursor:not-allowed}
 @media(max-width:720px){.agent-area-secondary>span{display:block}.agent-area-chip{flex:1 1 auto}}
+
+/* New assigned chat modal: global, notable, one at a time */
+.assign-alert-overlay{position:fixed;inset:0;z-index:2000;background:rgba(8,20,14,.62);display:flex;align-items:center;justify-content:center;padding:16px}
+.assign-alert-card{position:relative;width:min(480px,100%);max-height:calc(100dvh - 32px);overflow-y:auto;background:#fff;color:#17212e;border:3px solid #16a34a;border-radius:18px;box-shadow:0 24px 70px #0008;padding:26px 24px 22px;animation:assign-alert-in .25s ease-out}
+@keyframes assign-alert-in{from{transform:scale(.94) translateY(10px);opacity:0}to{transform:none;opacity:1}}
+@media(prefers-reduced-motion:reduce){.assign-alert-card{animation:none}}
+.assign-alert-card h2{margin:0 36px 6px 0;font-size:1.45rem;line-height:1.2;color:#14532d}
+.assign-alert-help{margin:0 0 10px;font-size:1rem}
+.assign-alert-queue{margin:0 0 10px;font-weight:700;color:#b45309}
+.assign-alert-close{position:absolute;top:10px;right:12px;width:48px;height:48px;border:0;background:transparent;font-size:30px;line-height:1;cursor:pointer;color:#334155}
+.assign-alert-contact{display:flex;flex-direction:column;gap:2px;margin:12px 0}
+.assign-alert-contact strong{font-size:1.3rem;overflow-wrap:anywhere}
+.assign-alert-contact span{color:#475569;font-size:1rem}
+.assign-alert-meta{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.assign-alert-meta span{background:#dcfce7;border:1px solid #86efac;border-radius:999px;padding:6px 12px;font-size:.95rem;overflow-wrap:anywhere}
+.assign-alert-message{background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;padding:14px;font-size:1.02rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 18px}
+.assign-alert-attend{display:block;width:100%;min-height:64px;border:0;border-radius:14px;background:#16a34a;color:#fff;font-size:1.2rem;font-weight:800;cursor:pointer;box-shadow:0 10px 24px #16a34a55}
+.assign-alert-attend:hover,.assign-alert-attend:focus-visible{background:#15803d;outline:3px solid #86efac;outline-offset:2px}
+.assign-alert-snooze{display:block;width:100%;min-height:56px;margin-top:12px;border:2px solid #cbd5e1;border-radius:14px;background:#fff;color:#334155;font-size:1.05rem;font-weight:700;cursor:pointer}
+@media(max-width:600px){.assign-alert-overlay{padding:10px;align-items:flex-end}.assign-alert-card{padding:22px 18px 18px;border-radius:18px 18px 12px 12px}.assign-alert-card h2{font-size:1.3rem}}
