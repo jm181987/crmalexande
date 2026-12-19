@@ -259,7 +259,7 @@ async function syncWebhookMessage(companyId,botId,payload,eventHash){
  if(!event)return false;
  const external='sistema-ia2:'+botId+':'+event.id;
  const existing=await query('SELECT m.id,m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.external_id=$1 AND c.company_id=$2',[external,companyId]);
- if(existing.rowCount){await routeInboundByArea({companyId,conversationId:existing.rows[0].conversation_id,text:event.direction==='inbound'?event.body:'',signal:event.routing||null},query);return false}
+ if(existing.rowCount){await routeInboundByArea({companyId,conversationId:existing.rows[0].conversation_id,text:event.direction==='inbound'?event.body:'',botText:event.direction==='outbound'?event.body:'',signal:event.routing||null},query);return false}
  let contact=await query('SELECT id FROM contacts WHERE company_id=$1 AND phone=$2 LIMIT 1',[companyId,event.phone]);
  if(!contact.rowCount)contact=await query("INSERT INTO contacts(company_id,name,phone,source) VALUES($1,$2,$3,'whatsapp') RETURNING id",[companyId,event.name,event.phone]);
  let conversation=await query("SELECT id FROM conversations WHERE company_id=$1 AND channel='whatsapp' AND (external_id=$2 OR contact_id=$3) LIMIT 1",[companyId,event.phone,contact.rows[0].id]);
@@ -281,9 +281,9 @@ async function syncWebhookMessage(companyId,botId,payload,eventHash){
   if(event.direction==='inbound')await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
   else await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[conversation.rows[0].id]);
   // The AI that attends (Sistema IA 2/BuilderBot) manages the assignment
-  // event too: its outbound reply classifies by stored inbound context +
-  // routing signal, never by the bot text. >=65% assigns, else queue.
-  await routeInboundByArea({companyId,conversationId:conversation.rows[0].id,text:event.direction==='inbound'?event.body:'',signal:event.routing||null},query);
+  // event too: the sector its outbound reply names mandates over generic
+  // inbound keywords. >=65% assigns a responsible, else queue.
+  await routeInboundByArea({companyId,conversationId:conversation.rows[0].id,text:event.direction==='inbound'?event.body:'',botText:event.direction==='outbound'?event.body:'',signal:event.routing||null},query);
  }
  return Boolean(saved.rowCount);
 }

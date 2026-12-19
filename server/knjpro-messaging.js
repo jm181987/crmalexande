@@ -331,10 +331,11 @@ export async function storeKnjproEvent(companyId, event, {queryFn = query, count
   if (touchNow && (event.direction === 'inbound' || aiOutbound) &&
       (stored || !identity.assignee_id)) {
     // The attending AI manages the assignment event end to end: inbound
-    // classifies by its text; a bot reply classifies by stored inbound
-    // context + routing signal, never by the bot text.
+    // classifies by its text; a bot reply's named sector (Bazar) is the
+    // truth and mandates over generic inbound keywords.
     await routeInboundByArea({companyId, conversationId: identity.conversation_id,
       text: event.direction === 'inbound' ? event.body : '',
+      botText: aiOutbound ? event.body : '',
       signal: event.routing || null}, queryFn);
   }
   return {stored, ...identity};
@@ -558,13 +559,19 @@ export async function syncKnjproHistory(companyId, {queryFn = query, client = nu
             messages++;
             const result = await storeKnjproEvent(companyId, event, {queryFn, countUnread: false});
             if (result.stored) stored++;
-            if (event.direction === 'inbound' && result.conversation_id) {
-              // Latest inbound wins for classification; routing runs once
-              // per conversation after the import, even if every message
-              // was already stored by an earlier sync.
-              toRoute.set(String(result.conversation_id),
-                {conversationId: result.conversation_id, text: event.body || '',
-                 signal: event.routing || null});
+            if (result.conversation_id &&
+                (event.direction === 'inbound' ||
+                 ['bot', 'ai', 'followup'].includes(event.origin))) {
+              // Latest inbound + latest bot reply (its named sector
+              // mandates); routing runs once per conversation after the
+              // import, even if every message was already stored.
+              const prev = toRoute.get(String(result.conversation_id)) ||
+                {conversationId: result.conversation_id, text: '',
+                 botText: '', signal: null};
+              if (event.direction === 'inbound') prev.text = event.body || '';
+              else prev.botText = event.body || '';
+              if (event.routing) prev.signal = event.routing;
+              toRoute.set(String(result.conversation_id), prev);
             }
           }
         }
@@ -625,17 +632,19 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
       .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, normalized, null))
       .filter(Boolean)
       .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-    let stored = 0, latestInbound = null, conversationId = null;
+    let stored = 0, latestInbound = null, latestBot = null, conversationId = null;
     for (const event of items) {
       const result = await storeKnjproEvent(companyId, event, {queryFn: deps.queryFn || query, countUnread: false});
       if (result.stored) stored++;
       if (result.conversation_id) conversationId = result.conversation_id;
       if (event.direction === 'inbound') latestInbound = event;
+      else if (['bot', 'ai', 'followup'].includes(event.origin)) latestBot = event;
     }
     const routing = conversationId
       ? await routeConversationsByArea(companyId,
           [{conversationId, text: latestInbound?.body || '',
-            signal: latestInbound?.routing || null}],
+            botText: latestBot?.body || '',
+            signal: latestBot?.routing || latestInbound?.routing || null}],
           deps.queryFn || query)
           .catch(() => ({assigned: 0, general_queue: 0, no_agent: 0, skipped: 1}))
       : null;

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  classifyConversation, chooseAreaAgent, routeConversationByArea,
+  classifyConversation, chooseAreaAgent, chooseFallbackResponsible,
+  extractBotNamedArea, routeConversationByArea,
   validateAgentAreaConfig, saveAgentAreaConfig, DEFAULT_AREA_RULES
 } from '../server/agent-areas.js';
 import {normalizeKnjproWebhook} from '../server/knjpro.js';
@@ -79,12 +80,15 @@ function fakeDb() {
     }
     if (s.includes('latest_body')) {
       const rows = [...state.conversations.entries()]
-        .filter(([key, c]) => key.startsWith(params[0] + ':') && !c.assignee_id &&
+        .filter(([key, c]) => key.startsWith(params[0] + ':') &&
           !c.assignment_manual &&
-          [null, undefined, 'general_queue', 'area_unassigned'].includes(c.assignment_source))
+          ((!c.assignee_id &&
+            [null, undefined, 'general_queue', 'area_unassigned'].includes(c.assignment_source)) ||
+           c.assignment_source === 'area_fallback'))
         .map(([, c]) => ({id: c.id, assignment_area: c.assignment_area,
           assignment_confidence: c.assignment_confidence,
-          latest_body: c.latest_body || ''}));
+          latest_body: c.latest_body || '',
+          latest_bot_body: c.latest_bot_body || ''}));
       return {rowCount: rows.length, rows};
     }
     if (s.includes("direction='inbound'")) return {rowCount: 0, rows: []};
@@ -94,8 +98,12 @@ function fakeDb() {
     }
     if (s.includes('FROM users u')) {
       const rows = state.users
-        .filter(u => u.company_id === params[0] && u.role === 'agent')
-        .map(u => ({...u, open_conversations: 0}));
+        .filter(u => u.company_id === params[0] && u.is_active !== false &&
+          ['agent', 'owner', 'manager'].includes(u.role))
+        .map(u => ({...u, open_conversations:
+          [...state.conversations.entries()]
+            .filter(([key, c]) => key.startsWith(params[0] + ':') &&
+              c.assignee_id === u.id).length}));
       return {rowCount: rows.length, rows};
     }
     if (s.startsWith('UPDATE conversations')) {
@@ -117,9 +125,9 @@ function fakeDb() {
         conv.assignment_source = 'area_unassigned';
         conv.assignment_reason = params[3];
         conv.assignment_confidence = params[5];
-      } else if (s.includes("assignment_source='area'")) {
+      } else if (s.includes('assignment_source=$7')) {
         conv.assignee_id = params[2]; conv.assignment_area = params[3];
-        conv.assignment_source = 'area';
+        conv.assignment_source = params[6];
         conv.assignment_reason = params[4];
         conv.assignment_confidence = params[5];
       }
@@ -212,15 +220,18 @@ test('manual assignment always wins over automatic routing', async () => {
   assert.equal(c.assignee_id, 'a-soporte');
 });
 
-test('confident area without agent stays in queue with reason', async () => {
+test('confident area without agent assigns fallback, never queue', async () => {
   const {state, queryFn} = fakeDb();
   const c = conv(state, 'co-a', 'conv-n');
   const r = await routeConversationByArea(
     {companyId: 'co-a', conversationId: 'conv-n',
      text: 'tengo una factura vencida, quiero pagar la deuda'}, queryFn);
-  assert.equal(r.reason, 'no_agent');
-  assert.equal(c.assignee_id, null);
+  assert.equal(r.routed, true);
+  assert.equal(r.fallback, true);
+  assert.ok(c.assignee_id, 'responsible assigned despite no Cobranzas agent');
   assert.equal(c.assignment_area, 'Cobranzas');
+  assert.equal(c.assignment_source, 'area_fallback');
+  assert.match(c.assignment_reason, /sin agente del área, asignado a .+ por disponibilidad/);
 });
 
 test('missing SQL degrades to a no-op', async () => {
@@ -343,14 +354,149 @@ test('reproduction: 92% calculated but disabled/no agent records why, save assig
   assert.equal(c.assignment_source, 'area');
 });
 
-test('92% with no area agent leaves visible area-queue reason', async () => {
+test('92% with no area agent assigns fallback with visible reason', async () => {
   const {state, queryFn} = fakeDb();
   const c = conv(state, 'co-a', 'conv-tv-no-agent');
   const r = await routeConversationByArea({companyId: 'co-a',
     conversationId: 'conv-tv-no-agent', text: 'una TV',
     signal: {area: 'Electrónicos', confidence: 0.92}}, queryFn);
-  assert.equal(r.reason, 'no_agent');
-  assert.equal(c.assignment_source, 'area_unassigned');
+  assert.equal(r.routed, true);
+  assert.equal(r.fallback, true);
+  assert.ok(c.assignee_id);
+  assert.equal(c.assignment_source, 'area_fallback');
   assert.equal(c.assignment_confidence, 0.92);
-  assert.match(c.assignment_reason, /sin agente activo con área Electrónicos cargada/);
+  assert.match(c.assignment_reason,
+    /Electrónicos 92% · sin agente del área, asignado a .+ por disponibilidad/);
+});
+
+test('Ventas 86% without Ventas agent: least-loaded agent, badge reason', async () => {
+  const {state, queryFn} = fakeDb();
+  state.users.find(u => u.id === 'a-ventas').agent_area = 'Soporte';
+  state.users.find(u => u.id === 'a-soporte').agent_secondary_areas = [];
+  conv(state, 'co-a', 'busy-1', {assignee_id: 'a-ventas', assignment_source: 'area'});
+  conv(state, 'co-a', 'busy-2', {assignee_id: 'a-ventas', assignment_source: 'area'});
+  const c = conv(state, 'co-a', 'conv-ventas-86');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-ventas-86', text: 'quiero comprar',
+    signal: {area: 'Ventas', confidence: 0.86}}, queryFn);
+  assert.equal(r.routed, true);
+  assert.equal(r.fallback, true);
+  assert.equal(c.assignee_id, 'a-soporte', 'least open conversations wins');
+  assert.equal(c.assignment_area, 'Ventas');
+  assert.equal(c.assignment_source, 'area_fallback');
+  assert.equal(c.assignment_reason,
+    'Ventas 86% · sin agente del área, asignado a Santi Soporte por disponibilidad');
+  assert.ok(state.events.some(e => e[4] === 'area_fallback' &&
+    /Ventas 86%/.test(e[5])), 'event carries the same reason');
+});
+
+test('no agents at all: owner of the company takes >=65%, never other company', async () => {
+  const {state, queryFn} = fakeDb();
+  state.users = state.users.filter(u => u.company_id !== 'co-a');
+  state.users.push(
+    {id: 'a-manager', company_id: 'co-a', name: 'Marta Manager', role: 'manager',
+     is_active: true, agent_area: null, agent_secondary_areas: []},
+    {id: 'a-owner', company_id: 'co-a', name: 'Olga Owner', role: 'owner',
+     is_active: true, agent_area: null, agent_secondary_areas: []});
+  const c = conv(state, 'co-a', 'conv-owner');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-owner', text: 'precio para comprar',
+    signal: {area: 'Ventas', confidence: 0.86}}, queryFn);
+  assert.equal(r.routed, true);
+  assert.equal(c.assignee_id, 'a-owner');
+  assert.match(c.assignment_reason, /asignado a Olga Owner por disponibilidad/);
+  assert.equal(chooseFallbackResponsible([
+    {id: 'x', name: 'X', role: 'agent', is_active: true, open_conversations: 3},
+    {id: 'y', name: 'Y', role: 'agent', is_active: true, open_conversations: 1},
+    {id: 'z', name: 'Z', role: 'owner', is_active: true, open_conversations: 0}
+  ]).id, 'y');
+});
+
+test('bot reply naming Bazar mandates over comprar->Ventas, creates selectable area', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = [...DEFAULT_AREA_RULES];
+  const c = conv(state, 'co-a', 'conv-bazar');
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-bazar', text: 'quiero comprar, ¿precio?',
+    botText: '¡Perfecto! Te derivo al sector de Bazar para ayudarte.'}, queryFn);
+  assert.equal(r.routed, true);
+  assert.equal(r.area, 'Bazar');
+  assert.equal(c.assignment_area, 'Bazar', 'badge area is Bazar, not Ventas');
+  assert.ok(c.assignee_id, 'responsible assigned even with no Bazar agent');
+  assert.equal(c.assignment_source, 'area_fallback');
+  assert.match(c.assignment_reason,
+    /Bazar \d+% · sin agente del área, asignado a .+ por disponibilidad/);
+  assert.ok(state.rules['co-a'].some(rule => rule.area === 'Bazar'),
+    'Bazar becomes selectable in Configurar áreas');
+});
+
+test('bot-named registered areas mandate generally: Bazar, Juguetería, Perfumería', async () => {
+  const cases = [
+    ['Bazar', 'Te derivo al sector bazar.'],
+    ['Juguetería', 'Te paso con el área de Juguetería para ayudarte.'],
+    ['Perfumería', 'Un responsable de Perfumería te va a atender.']
+  ];
+  for (const [area, botText] of cases) {
+    const {state, queryFn} = fakeDb();
+    state.rules['co-a'] = [...DEFAULT_AREA_RULES,
+      {area, enabled: true, priority: 10, keywords: [area.toLowerCase()]}];
+    state.users.push({id: 'a-area', company_id: 'co-a', name: 'Agente ' + area,
+      role: 'agent', is_active: true, agent_area: area, agent_secondary_areas: []});
+    const c = conv(state, 'co-a', 'conv-' + area);
+    const r = await routeConversationByArea({companyId: 'co-a',
+      conversationId: 'conv-' + area,
+      text: 'quiero comprar, pasame el precio y el catálogo',
+      botText}, queryFn);
+    assert.equal(r.area, area, botText);
+    assert.equal(c.assignment_area, area);
+    assert.equal(c.assignee_id, 'a-area', 'goes to the ' + area + ' agent');
+    assert.equal(c.assignment_source, 'area');
+    assert.ok(r.confidence >= 0.65);
+  }
+  assert.equal(extractBotNamedArea('Te derivo al sector de Librería.', []), 'Librería');
+  assert.equal(extractBotNamedArea('Gracias por escribirnos.', DEFAULT_AREA_RULES), null);
+  const d = classifyConversation({text: 'quiero comprar precio',
+    rules: DEFAULT_AREA_RULES, signal: {area: 'Bazar', confidence: 0.86}});
+  assert.equal(d.area, 'Bazar', 'bot signal also mandates over keywords');
+  assert.equal(d.confidence, 0.86);
+});
+
+test('saving areas reassigns existing queue and fallback to the loaded agent', async () => {
+  const {state, queryFn} = fakeDb();
+  state.rules['co-a'] = [...DEFAULT_AREA_RULES,
+    {area: 'Bazar', enabled: true, priority: 10, keywords: ['bazar']}];
+  // The reported chat: queued Ventas 86% although the bot said Bazar.
+  const queued = conv(state, 'co-a', 'conv-queued-bazar', {
+    assignment_area: 'Ventas', assignment_source: 'area_unassigned',
+    assignment_confidence: 0.86, latest_body: 'quiero comprar',
+    latest_bot_body: 'Te derivo al sector de Bazar.'});
+  const fallback = conv(state, 'co-a', 'conv-fallback-ventas', {
+    assignee_id: 'a-soporte', assignment_area: 'Ventas',
+    assignment_source: 'area_fallback', assignment_confidence: 0.86,
+    latest_body: 'quiero comprar'});
+  const config = validateAgentAreaConfig({enabled: true,
+    rules: state.rules['co-a'],
+    agents: [{id: 'a-ventas', area: 'Bazar', secondary_areas: []},
+             {id: 'a-soporte', area: 'Ventas', secondary_areas: []}]});
+  assert.equal(config.error, undefined);
+  const saved = await saveAgentAreaConfig('co-a', config, queryFn);
+  assert.ok(saved.routing.assigned >= 2);
+  assert.equal(queued.assignment_area, 'Bazar', 'bot sector repaired on save');
+  assert.equal(queued.assignee_id, 'a-ventas', 'loaded Bazar agent takes the queue');
+  assert.equal(queued.assignment_source, 'area');
+  assert.equal(fallback.assignee_id, 'a-soporte', 'loaded Ventas agent takes fallback');
+  assert.equal(fallback.assignment_source, 'area');
+});
+
+test('manual assignment wins even when the bot names another sector', async () => {
+  const {state, queryFn} = fakeDb();
+  const c = conv(state, 'co-a', 'conv-manual-bazar',
+    {assignee_id: 'a-soporte', assignment_source: 'manual',
+     assignment_manual: true, assignment_area: 'Soporte'});
+  const r = await routeConversationByArea({companyId: 'co-a',
+    conversationId: 'conv-manual-bazar', text: 'quiero comprar',
+    botText: 'Te derivo al sector de Bazar.'}, queryFn);
+  assert.equal(r.reason, 'manual');
+  assert.equal(c.assignee_id, 'a-soporte');
+  assert.equal(c.assignment_area, 'Soporte');
 });
