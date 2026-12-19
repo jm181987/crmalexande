@@ -73,7 +73,8 @@ test('confidence percent and global mounting in the app shell', () => {
   assert.equal(main.match(/<IncomingWhatsappNotifications/g).length, 1);
   assert.ok(main.indexOf('<IncomingWhatsappNotifications') < main.indexOf('function Conversations'));
   assert.match(main, /assign-alert-overlay/);
-  assert.match(main, /onOpen\(alert\.conversation_id\)/);
+  assert.match(main, /\/takeover/); // Atender ahora takes over: AI pauses, human attends
+  assert.match(main, /onOpen\(id\)/);
   assert.match(main, /openConversationId/);
   const server = readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
   assert.match(server, /assignments_since/);

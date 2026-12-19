@@ -34,7 +34,7 @@ export function registerEvolution(app,auth){
  let response;try{response=await fetch(e.url+'/message/sendText/'+encodeURIComponent(e.instance),{method:'POST',headers:{apikey:e.key,'Content-Type':'application/json'},body:JSON.stringify({number:c.rows[0].external_id,text:body.trim()}),signal:AbortSignal.timeout(12000)})}catch{return res.status(502).json({error:'Evolution API unreachable'})}
  const result=await response.json().catch(()=>({}));if(!response.ok)return res.status(502).json({error:'Evolution API rejected message',status:response.status});
  const externalId=result.key?.id?e.instance+':'+result.key.id:null;
- const saved=await query("INSERT INTO messages(conversation_id,sender_id,direction,body,external_id) VALUES($1,$2,'outbound',$3,$4) RETURNING *",[c.rows[0].id,req.user.id,body.trim(),externalId]);
+ const saved=await query("INSERT INTO messages(conversation_id,sender_id,direction,body,external_id) VALUES($1,$2,'outbound',$3,$4) RETURNING *",[c.rows[0].id,req.user.id,body.trim(),externalId]);const {markHumanReply}=await import('./human-takeover.js');await markHumanReply({companyId:req.user.company_id,conversationId:req.params.id,userId:req.user.id},query);
  await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[c.rows[0].id]);res.status(201).json(saved.rows[0]);
  }));
 }
