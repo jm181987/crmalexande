@@ -2,6 +2,8 @@ import {signedMediaPath,mediaAuthorized} from './media-access.js';
 import crypto from 'node:crypto';
 import {query,tenantContext} from './db.js';
 import {routeInboundByArea,maybeSendDerivationNotice,signHumanMessage} from './agent-areas.js';
+import {createStatusCache} from './status-cache.js';
+const evolutionStatusCache=createStatusCache();
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const cfg=()=>({url:(process.env.EVOLUTION_API_URL||'').replace(/\/$/,''),key:process.env.EVOLUTION_API_KEY,origin:(process.env.PUBLIC_APP_URL|| (process.env.VERCEL_PROJECT_PRODUCTION_URL?'https://'+process.env.VERCEL_PROJECT_PRODUCTION_URL:'')).replace(/\/$/,'')});
 const ready=e=>(e.url.startsWith('https://')||(process.env.EVOLUTION_ALLOW_INSECURE_HTTP==='true'&&/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$/.test(e.url)))&&Boolean(e.key);
@@ -105,13 +107,18 @@ export function registerEvolutionInstances(app,auth){
  app.get('/api/evolution/instances/:id/status',auth,safe(async(req,res)=>{
  const x=await query('SELECT id,name FROM crm_evolution_instances WHERE id=$1 AND company_id=$2',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);
  const e=cfg();if(!ready(e))return res.status(503).json({error:'Evolution configuration incomplete',code:'configuration'});
- let d;
- try{d=await remote(e,'/instance/connectionState/'+encodeURIComponent(x.rows[0].name))}
- catch(err){if(err.upstreamStatus===404)return res.json({state:'not_found',source:'evolution',hint:'Instance not found in the configured Evolution API; verify whether this is an old instance',checked_at:new Date().toISOString()});throw err}
- const state=String(d.instance?.state||d.instance?.connectionStatus||d.state||d.connectionStatus||d.status||'unknown').toLowerCase();
- // The upstream connection state is authoritative; stored webhook state may be stale.
- try{await recordConnection(x.rows[0].id,req.user.company_id,state,'poll')}catch(err){console.warn('Evolution status history unavailable',err.code||err.message)}
- res.json({state,source:'evolution',checked_at:new Date().toISOString()});
+ // Cached 20s + in-flight deduped per company/instance: N tabs polling
+ // status share one Evolution call and one DB write per window.
+ const result=await evolutionStatusCache.get(req.user.company_id+':'+x.rows[0].id,async()=>{
+  let d;
+  try{d=await remote(e,'/instance/connectionState/'+encodeURIComponent(x.rows[0].name))}
+  catch(err){if(err.upstreamStatus===404)return {state:'not_found',source:'evolution',hint:'Instance not found in the configured Evolution API; verify whether this is an old instance',checked_at:new Date().toISOString()};throw err}
+  const state=String(d.instance?.state||d.instance?.connectionStatus||d.state||d.connectionStatus||d.status||'unknown').toLowerCase();
+  // The upstream connection state is authoritative; stored webhook state may be stale.
+  try{await recordConnection(x.rows[0].id,req.user.company_id,state,'poll')}catch(err){console.warn('Evolution status history unavailable',err.code||err.message)}
+  return {state,source:'evolution',checked_at:new Date().toISOString()};
+ });
+ res.json(result);
  }));
  app.get('/api/evolution/instances/:id/history',auth,admin,safe(async(req,res)=>{
   const instance=await query('SELECT id FROM crm_evolution_instances WHERE id=$1 AND company_id=$2'+instanceScope(req),instanceArgs(req,req.params.id,req.user.company_id));

@@ -89,3 +89,68 @@ export function pollDelayWithJitter(baseMs, random = Math.random) {
   const base = Math.max(1000, Number(baseMs) || 5000);
   return Math.round(base * (0.8 + 0.4 * Math.min(1, Math.max(0, random()))));
 }
+
+// In-flight GET dedupe: identical concurrent reads share one network
+// request instead of N tabs/components multiplying limiter usage.
+export function createInFlightDedupe() {
+  const pending = new Map();
+  return {
+    run(key, loader) {
+      if (pending.has(key)) return pending.get(key);
+      const promise = Promise.resolve().then(loader).finally(() => pending.delete(key));
+      pending.set(key, promise);
+      return promise;
+    },
+    get size() { return pending.size; }
+  };
+}
+
+// Bounded fan-out with per-item jitter and one 429 retry (Retry-After or
+// backoff). Used for Evolution instance status: 30 instances must not fire
+// 30 simultaneous requests from every open tab.
+export async function mapFanOut(items, fn, {concurrency = 4, jitterMs = 200, random = Math.random,
+  sleep = ms => new Promise(r => setTimeout(r, ms))} = {}) {
+  const list = Array.from(items || []);
+  const results = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const index = next++;
+      if (jitterMs > 0) await sleep(Math.round(jitterMs * Math.min(1, Math.max(0, random()))));
+      try {
+        results[index] = {status: 'fulfilled', value: await fn(list[index], index)};
+      } catch (error) {
+        if (error?.status === 429) {
+          const wait = Number.isFinite(error.retryAfter) && error.retryAfter > 0
+            ? Math.min(10000, error.retryAfter * 1000) : 1000 + Math.round(1000 * random());
+          await sleep(wait);
+          try { results[index] = {status: 'fulfilled', value: await fn(list[index], index)}; continue; }
+          catch (retryError) { results[index] = {status: 'rejected', reason: retryError}; continue; }
+        }
+        results[index] = {status: 'rejected', reason: error};
+      }
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(Math.max(1, concurrency), list.length || 1)}, worker));
+  return results;
+}
+
+// Coalesce bursts of live-update events into one trailing refresh, so a
+// burst of incoming chats does not refetch Contacts/Opportunities per event.
+export function createCoalescedTrigger(fn, delayMs = 800) {
+  let timer = null;
+  return {
+    schedule() {
+      if (timer) return;
+      timer = setTimeout(() => { timer = null; fn(); }, delayMs);
+    },
+    cancel() { if (timer) clearTimeout(timer); timer = null; },
+    get pending() { return timer !== null; }
+  };
+}
+
+// When a hidden tab becomes visible, every poller used to fire at once.
+// Spread the resume over ~0.25-2s instead.
+export function visibleResumeDelay(random = Math.random) {
+  return Math.round(250 + 1750 * Math.min(1, Math.max(0, random())));
+}
