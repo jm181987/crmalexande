@@ -34,7 +34,12 @@ export function registerKnjproAdmin(app, auth) {
   const route = (method, path, handler, middleware = guard) => app[method](root + path, auth, middleware, async (req, res) => {
     try { await handler(req, res); } catch (err) {
       if (err instanceof TypeError) return res.status(400).json({error: err.message});
-      res.status(err.status === 429 ? 429 : err.status || 502).json({error: err.status ? err.message : 'KNJ request failed'});
+      if (err.status === 429 || err.code === 'knjpro_rate_limited') {
+        if (err.retryAfter) res.setHeader('Retry-After', String(Math.ceil(err.retryAfter)));
+        return res.status(429).json({error: 'Demasiadas solicitudes seguidas a KNJ. Esperá unos segundos y reintentá.',
+          code: 'RATE_LIMITED', retry_after: err.retryAfter ?? null});
+      }
+      res.status(err.status || 502).json({error: err.status ? err.message : 'KNJ request failed'});
     }
   });
   async function configured(req, res) {

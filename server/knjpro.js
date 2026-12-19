@@ -1,4 +1,4 @@
-import {createHmac, timingSafeEqual} from 'node:crypto';
+import {createHmac, timingSafeEqual, createHash} from 'node:crypto';
 // Optional KNJ administrative client. No network activity on import.
 const NUM=/^[1-9][0-9]{0,17}$/;
 const BASE = 'https://bots.knjpro.site/api/v1/admin';
@@ -8,25 +8,76 @@ const id = value => {
   return s;
 };
 
-export function createKnjproClient({ token, fetchImpl = globalThis.fetch } = {}) {
+// Bounded concurrency per KNJ token, shared across client instances (a new
+// client is created per CRM request, so an instance-local semaphore would
+// limit nothing). KNJ allows 8 concurrent messaging requests per key; the
+// CRM stays well under that so sync bursts cannot starve human sends.
+const knjproSlots = new Map();
+export const KNJPRO_MAX_CONCURRENT = 4;
+function acquireKnjproSlot(token, maxConcurrent) {
+  const key = createHash('sha256').update(token).digest('hex').slice(0, 16);
+  let slot = knjproSlots.get(key);
+  if (!slot) { slot = {active: 0, queue: []}; knjproSlots.set(key, slot); }
+  return new Promise(resolve => {
+    const take = () => {
+      slot.active++;
+      resolve(() => {
+        slot.active--;
+        const next = slot.queue.shift();
+        if (next) next();
+        else if (!slot.active) knjproSlots.delete(key);
+      });
+    };
+    if (slot.active < maxConcurrent) take();
+    else slot.queue.push(take);
+  });
+}
+export function parseKnjproRetryAfter(value, now = Date.now()) {
+  if (value === null || value === undefined || value === '') return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds);
+  const at = Date.parse(String(value));
+  return Number.isFinite(at) ? Math.max(0, (at - now) / 1000) : null;
+}
+// Idempotent KNJ calls may retry after a 429: reads, the per-conversation AI
+// toggle and settings/webhook writes (explicit desired state). Message sends
+// (POST .../messages) are never retried: a retry could duplicate a WhatsApp
+// message the customer already received.
+const knjproRetryable = (method, path) =>
+  method === 'GET' || method === 'HEAD' ||
+  (method === 'PATCH' && /\/conversations\/[^/]+\/ai$/.test(path)) ||
+  (method === 'PATCH' && /\/bots\/[^/]+\/settings$/.test(path)) ||
+  (method === 'PUT' && /\/webhook$/.test(path));
+
+export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
+  sleepImpl = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  maxConcurrent = KNJPRO_MAX_CONCURRENT, maxRetries = 2 } = {}) {
   if (typeof token !== 'string' || !/^[a-fA-F0-9]{64}$/.test(token)) {
     throw new TypeError('Invalid KNJ token format');
   }
-  async function request(path, { method = 'GET', body, png = false } = {}) {
-    const response = await fetchImpl(BASE + path, {
-      method,
-      redirect: 'error',
-      signal: AbortSignal.timeout(15000),
-      headers: {
-        Authorization: 'Bearer ' + token,
-        Accept: png ? 'image/png' : 'application/json',
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) })
-    });
+  async function requestOnce(path, { method = 'GET', body, png = false } = {}) {
+    const release = await acquireKnjproSlot(token, Math.max(1, maxConcurrent));
+    let response;
+    try {
+      response = await fetchImpl(BASE + path, {
+        method,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          Authorization: 'Bearer ' + token,
+          Accept: png ? 'image/png' : 'application/json',
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      });
+    } finally { release(); }
     if (!response.ok) {
       const error = new Error('KNJ request failed: HTTP ' + response.status);
       error.status = response.status;
+      if (response.status === 429) {
+        error.code = 'knjpro_rate_limited';
+        error.retryAfter = parseKnjproRetryAfter(response.headers.get('retry-after'));
+      }
       throw error;
     }
     if (png) {
@@ -35,6 +86,21 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch } = {})
     }
     if (response.status === 204) return {data:null};
     return response.json();
+  }
+  async function request(path, options = {}) {
+    const method = options.method || 'GET';
+    for (let attempt = 0; ; attempt++) {
+      try { return await requestOnce(path, options); }
+      catch (error) {
+        if (error?.status !== 429 || attempt >= maxRetries || !knjproRetryable(method, path)) throw error;
+        // Respect Retry-After, bounded so a CRM request never hangs for a
+        // full limiter window; exponential fallback when the header is absent.
+        const waitMs = error.retryAfter !== null && error.retryAfter !== undefined
+          ? Math.min(10000, Math.max(250, error.retryAfter * 1000))
+          : Math.min(10000, 500 * 2 ** attempt);
+        await sleepImpl(waitMs);
+      }
+    }
   }
   function list(path, { companyId, limit = 50, after } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new TypeError('Invalid limit');
@@ -260,7 +326,9 @@ export function validateConversationAi(ai) {
     const when = new Date(ai.paused_until);
     if (!Number.isFinite(when.getTime())) throw new TypeError('Invalid paused_until');
     out.paused_until = when.toISOString();
-  } else if (!ai.ai_enabled) out.paused_until = null;
+  // Always send paused_until explicitly: null clears any previous timed
+  // pause on resume instead of leaving it to the server's default handling.
+  } else out.paused_until = null;
   return out;
 }
 export function knjproInstanceState(data) {
