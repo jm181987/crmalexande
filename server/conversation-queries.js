@@ -126,14 +126,25 @@ export async function chatMessageRows(user, conversationId, afterId, queryFn) {
   const order = cursorSql
     ? 'ORDER BY m.created_at ASC,m.id ASC LIMIT 200'
     : 'ORDER BY m.created_at DESC,m.id DESC LIMIT 500';
-  const r = await queryFn(
-    `SELECT m.*,u.name AS sender_name,co.name AS company_name FROM messages m
+  // sender_area + conversation_area identify a human reply in the CRM as
+  // agent + area (takeover), not just a bare name. Fallback keeps older
+  // schemas (area SQL pending) reading exactly as before.
+  const threadSql = extra =>
+    `SELECT m.*,u.name AS sender_name,co.name AS company_name${extra} FROM messages m
      JOIN conversations v ON v.id=m.conversation_id AND v.company_id=$2
      JOIN companies co ON co.id=v.company_id
      LEFT JOIN users u ON u.id=m.sender_id AND u.company_id=v.company_id
      WHERE m.conversation_id=ANY($1::uuid[])
-       AND (v.id=$3 OR m.direction IN ('inbound','outbound'))${cursorSql} ${order}`,
-    args);
+       AND (v.id=$3 OR m.direction IN ('inbound','outbound'))${cursorSql} ${order}`;
+  let r;
+  try {
+    r = await queryFn(threadSql(
+      ',u.agent_area AS sender_area,' +
+      'COALESCE(v.attention_area,v.assignment_area) AS conversation_area'), args);
+  } catch (error) {
+    if (error?.code !== '42703') throw error;
+    r = await queryFn(threadSql(''), args);
+  }
   if (cursorSql) {
     const rows = visibleChatMessages(r.rows);
     const cursorTime = new Date(cursorRow.created_at).getTime();

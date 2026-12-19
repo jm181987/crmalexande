@@ -40,7 +40,7 @@ test('every attending AI path routes the assignment event (inbound + bot outboun
   // BuilderBot/Sistema IA 2: signal extracted, outbound routes, duplicate retries.
   assert.match(bb,/extractRoutingSignal\(item,payload,data\)/);
   assert.match(bb,/botText:event\.direction==='outbound'\?event\.body:'',signal:event\.routing/);
-  assert.match(bb,/existing\.rowCount\)\{await routeInboundByArea/);
+  assert.match(bb,/existing\.rowCount\)\{const routing=await routeInboundByArea/);
   // Plataforma/Evolution: fromMe routes by context, duplicate retries.
   assert.match(ev,/text:direction==='inbound'\?String\(body\):''/);
   assert.match(ev,/dup\.rowCount\)\{[^}]*routeInboundByArea/);

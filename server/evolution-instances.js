@@ -1,7 +1,7 @@
 import {signedMediaPath,mediaAuthorized} from './media-access.js';
 import crypto from 'node:crypto';
 import {query,tenantContext} from './db.js';
-import {routeInboundByArea} from './agent-areas.js';
+import {routeInboundByArea,maybeSendDerivationNotice,signHumanMessage} from './agent-areas.js';
 const safe=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const cfg=()=>({url:(process.env.EVOLUTION_API_URL||'').replace(/\/$/,''),key:process.env.EVOLUTION_API_KEY,origin:(process.env.PUBLIC_APP_URL|| (process.env.VERCEL_PROJECT_PRODUCTION_URL?'https://'+process.env.VERCEL_PROJECT_PRODUCTION_URL:'')).replace(/\/$/,'')});
 const ready=e=>(e.url.startsWith('https://')||(process.env.EVOLUTION_ALLOW_INSECURE_HTTP==='true'&&/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$/.test(e.url)))&&Boolean(e.key);
@@ -25,6 +25,17 @@ async function recordConnection(instanceId,companyId,state,source){
  if(previous.rows[0]?.state===value)return;
  await query('INSERT INTO crm_evolution_connection_events(instance_id,company_id,state,source) VALUES($1,$2,$3,$4)',[instanceId,companyId,value,source]);
  await query("UPDATE crm_evolution_instances SET status=$2 WHERE id=$1 AND status <> 'deleted'",[instanceId,value]);
+}
+// Derivation identity on Plataforma/Evolution: one short follow-up on
+// the same instance naming the responsible's real name + area. LID-only
+// chats (no verified phone) and no-agent assignments send nothing.
+async function derivationNoticeEvolution(inst,conversationId,phone,botText,routing){
+ if(!/^\d{8,15}$/.test(String(phone||'')))return null;
+ return maybeSendDerivationNotice({companyId:inst.company_id,conversationId,routing,botText,
+  send:async text=>{const e=cfg();if(!ready(e))throw Object.assign(new Error('Evolution API no configurada'),{status:503});
+   const sent=await remote(e,'/message/sendText/'+encodeURIComponent(inst.name),'POST',{number:phone,text});
+   await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,'outbound',$2,$3) ON CONFLICT DO NOTHING",[conversationId,text,sent.key?.id?inst.name+':'+sent.key.id:null]);
+   await query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND company_id=$2',[conversationId,inst.company_id]);}},query);
 }
 export async function removeEvolutionInstance(name){
  const e=cfg();
@@ -199,7 +210,7 @@ export function registerEvolutionInstances(app,auth){
  const phone=phoneJid?phoneJid.split('@')[0]:'lid:'+lidJid.split('@')[0];
  const external=inst.name+':'+key.id;
  const dup=await query('SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.external_id=$1 AND c.company_id=$2',[external,inst.company_id]);
- if(dup.rowCount){const dupBody=item.message?.conversation||item.message?.extendedTextMessage?.text||'';await routeInboundByArea({companyId:inst.company_id,conversationId:dup.rows[0].conversation_id,text:key.fromMe===true?'':String(dupBody),botText:key.fromMe===true?String(dupBody):''},query);continue}
+ if(dup.rowCount){const dupBody=item.message?.conversation||item.message?.extendedTextMessage?.text||'';const routing=await routeInboundByArea({companyId:inst.company_id,conversationId:dup.rows[0].conversation_id,text:key.fromMe===true?'':String(dupBody),botText:key.fromMe===true?String(dupBody):''},query);if(key.fromMe===true)await derivationNoticeEvolution(inst,dup.rows[0].conversation_id,phone,String(dupBody),routing);continue}
  let c=await query('SELECT id FROM contacts WHERE company_id=$1 AND phone=$2 LIMIT 1',[inst.company_id,phone]);
  if(!c.rowCount)c=await query("INSERT INTO contacts(company_id,name,phone,source) VALUES($1,$2,$3,'whatsapp') RETURNING id",[inst.company_id,String(item.pushName||phone).slice(0,200),phone]);
  let conv=await query("SELECT id FROM conversations WHERE company_id=$1 AND channel='whatsapp' AND external_id=$2 LIMIT 1",[inst.company_id,inst.name+':'+phone]);
@@ -247,7 +258,7 @@ export function registerEvolutionInstances(app,auth){
  }
  const direction=key.fromMe===true?'outbound':'inbound';
  const saved=await query("INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id",[conv.rows[0].id,direction,mediaMarker?((mediaCaption?mediaCaption+'\n':'')+mediaMarker):String(body).slice(0,10000),external]);
- if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:direction==='inbound'?String(body):'',botText:direction==='outbound'?String(body):''},query)}
+ if(saved.rowCount){await query('UPDATE conversations SET unread_count=unread_count+$2,updated_at=now() WHERE id=$1',[conv.rows[0].id,direction==='inbound'?1:0]);console.info('Evolution message stored',{instance:inst.name,direction});const routing=await routeInboundByArea({companyId:inst.company_id,conversationId:conv.rows[0].id,text:direction==='inbound'?String(body):'',botText:direction==='outbound'?String(body):''},query);if(direction==='outbound')await derivationNoticeEvolution(inst,conv.rows[0].id,phone,String(body),routing)}
  }res.sendStatus(200);
  }));
  const mediaTypes={'application/pdf':'document','image/jpeg':'image','image/png':'image','image/webp':'image','audio/mpeg':'audio','audio/ogg':'audio','audio/mp4':'audio','audio/webm':'audio','video/mp4':'video'};
@@ -354,8 +365,10 @@ export function registerEvolutionInstances(app,auth){
  const inst=await query('SELECT id FROM crm_evolution_instances WHERE company_id=$1 AND name=$2',[req.user.company_id,match[1]]);if(!inst.rowCount)return res.sendStatus(403);
  const e=cfg();if(!ready(e))return res.sendStatus(503);
  if(match[2].startsWith('lid:'))return res.status(409).json({error:'This chat uses a WhatsApp LID without a verified phone number. Reply requires resolving its phone JID first.'});
- const sent=await remote(e,'/message/sendText/'+encodeURIComponent(match[1]),'POST',{number:match[2],text:body.trim()});
- const x=await query("INSERT INTO messages(conversation_id,sender_id,direction,body,external_id) VALUES($1,$2,'outbound',$3,$4) ON CONFLICT DO NOTHING RETURNING *",[req.params.id,req.user.id,body.trim(),sent.key?.id?match[1]+':'+sent.key.id:null]);
+ const signed=signHumanMessage(body,req.user.name);
+ const sent=await remote(e,'/message/sendText/'+encodeURIComponent(match[1]),'POST',{number:match[2],text:signed});
+ const x=await query("INSERT INTO messages(conversation_id,sender_id,direction,body,external_id) VALUES($1,$2,'outbound',$3,$4) ON CONFLICT DO NOTHING RETURNING *",[req.params.id,req.user.id,signed,sent.key?.id?match[1]+':'+sent.key.id:null]);
+ const {markHumanReply}=await import('./human-takeover.js');await markHumanReply({companyId:req.user.company_id,conversationId:req.params.id,userId:req.user.id},query);
  await query('UPDATE conversations SET updated_at=now() WHERE id=$1',[req.params.id]);
  res.status(201).json(x.rows[0]||{sent:true,external_id:sent.key?.id?match[1]+':'+sent.key.id:null});
  }));
