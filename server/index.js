@@ -156,8 +156,8 @@ app.post('/api/auth/login',asyncRoute(async(req,res)=>{
  if(!secret)return res.status(503).json({error:'Authentication not configured'});
  const {email,password}=req.body;if(!valid(email)||!valid(password))return res.status(400).json({error:'Email and password required'});
  const r=process.env.TENANT_RLS_ENABLED==='true'?await query('SELECT * FROM public.crm_auth_user_by_email($1)',[email.trim()]):await query('SELECT * FROM users WHERE lower(email)=lower($1) AND is_active=true',[email.trim()]);
- if(!r.rowCount||!(await bcrypt.compare(password,r.rows[0].password_hash))){void notifyAccess({success:false,user:r.rows[0]||null,attemptedEmail:email.trim(),meta:requestMeta(req)});return res.status(401).json({error:'Invalid credentials'});}
- const u=r.rows[0];void notifyAccess({success:true,user:u,meta:requestMeta(req)});res.cookie('crm_session',jwt.sign({sub:u.id},secret,{algorithm:'HS256',expiresIn:'8h'}),cookie);
+ if(!r.rowCount||!(await bcrypt.compare(password,r.rows[0].password_hash))){await notifyAccess({success:false,user:r.rows[0]||null,attemptedEmail:email.trim(),meta:requestMeta(req)});return res.status(401).json({error:'Invalid credentials'});}
+ const u=r.rows[0];await notifyAccess({success:true,user:u,meta:requestMeta(req)});res.cookie('crm_session',jwt.sign({sub:u.id},secret,{algorithm:'HS256',expiresIn:'8h'}),cookie);
  res.json({user:{id:u.id,name:u.name,email:u.email,role:u.role}});
 }));
 app.post('/api/auth/logout',(req,res)=>{res.clearCookie('crm_session',{path:'/',httpOnly:true,sameSite:'lax',secure:cookie.secure});res.json({ok:true});});
@@ -395,7 +395,7 @@ app.post('/api/platform/support/:id/start',auth,platformAdmin,asyncRoute(async(r
  if(!validUuid(req.params.id))return res.sendStatus(400);
  const c=await pool.query('SELECT id,name FROM public.companies WHERE id=$1',[req.params.id]);if(!c.rowCount)return res.sendStatus(404);
  await pool.query('INSERT INTO public.crm_platform_support_audit(admin_user_id,company_id,action) VALUES($1,$2,$3)',[req.user.id,req.params.id,'start']);
- void notifyAccess({success:true,user:{...req.user,role:'admin global'},companyId:req.params.id,companyName:c.rows[0].name,meta:requestMeta(req),kind:'support'});
+ await notifyAccess({success:true,user:{...req.user,role:'admin global'},companyId:req.params.id,companyName:c.rows[0].name,meta:requestMeta(req),kind:'support'});
  res.cookie('crm_session',jwt.sign({sub:req.user.id,supportCompanyId:req.params.id},secret,{algorithm:'HS256',expiresIn:'2h'}),cookie);
  res.json({company:c.rows[0]});
 }));
