@@ -176,7 +176,8 @@ export function registerBuilderbot(app,auth){
  // while Evolution continues to receive and send WhatsApp messages.
  app.get('/api/conversations/:id/builderbot-ai',auth,operator,wrap(async(req,res)=>{
   if(!uuid(req.params.id))return res.sendStatus(400);
-  const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'",[req.params.id,req.user.company_id]);
+  const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
+  const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),args);
   if(!c.rowCount)return res.sendStatus(404);
   const number=contactPhone(c.rows[0]);
   if(!number)return res.json({paused:null,updated_at:null,remote_control_enabled:false,error:'No se identificó un número WhatsApp válido para este contacto',provider:'builderbot',chat_provider:'evolution'});
@@ -185,7 +186,8 @@ export function registerBuilderbot(app,auth){
  }));
  app.put('/api/conversations/:id/builderbot-ai',auth,operator,wrap(async(req,res)=>{
   if(!uuid(req.params.id)||typeof req.body?.paused!=='boolean')return res.sendStatus(400);
-  const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'",[req.params.id,req.user.company_id]);
+  const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
+  const c=await query("SELECT co.phone,c.external_id FROM public.conversations c JOIN public.contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),args);
   if(!c.rowCount)return res.sendStatus(404);
   const number=contactPhone(c.rows[0]);
   if(!number)return res.status(409).json({error:'No se pudo identificar un número WhatsApp válido para BuilderBot. Revisá el teléfono del contacto.'});

@@ -59,6 +59,16 @@ ven sus conversaciones asignadas, como hasta ahora).
   el routing automático no vuelve a tocar esa conversación. Desasignar a
   mano la devuelve a la cola general y el bot puede volver a clasificarla.
 
+## Visibilidad
+
+Una vez asignado, **solo el responsable ve ese chat**: lista, hilo,
+búsqueda, notificaciones y API filtran por `assignee_id` para agentes, y
+un agente no puede abrir ni operar el chat de otro responsable. El
+**owner ve todos** los chats con badge **responsable · área**, y el
+**admin global en modo soporte** ve todos como owner. La **cola general**
+(sin responsable) la ven owner/admin (y manager, como hasta ahora), no
+los agentes.
+
 ## Aislamiento
 
 Todo está filtrado por `company_id`: reglas, agentes y áreas son de cada
