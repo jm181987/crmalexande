@@ -1,12 +1,20 @@
 import {createCipheriv, createDecipheriv, createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
-import {createKnjproClient, verifyKnjproSignature, normalizeKnjproWebhook} from './knjpro.js';
+import {signedMediaPath} from './media-access.js';
+import {
+  createKnjproClient, verifyKnjproSignature, normalizeKnjproWebhook,
+  normalizeKnjproPhone, knjproPhoneVariants, cleanKnjproName,
+  shouldUpdateKnjproContactName, normalizeKnjproHistoryConversation,
+  normalizeKnjproHistoryMessage, knjproInstanceState
+} from './knjpro.js';
 export {verifyKnjproSignature, normalizeKnjproWebhook};
 
 // KNJ BOT CLOUD as an optional WhatsApp messaging provider.
 // Disabled unless KNJPRO_ENABLED=true AND the company has a complete config
 // (enabled + instance_id + token) in crm_knjpro_settings. Evolution stays the
-// default provider; nothing here runs on import.
+// default provider; nothing here runs on import, and every route/helper in
+// this module is only reached when provider='knjpro' (or via the signed KNJ
+// webhook), so Evolution/BuilderBot behaviour is untouched.
 const NUM = /^[1-9][0-9]{0,17}$/;
 const secret = () => process.env.KNJPRO_ENCRYPTION_KEY || '';
 const key = () => {
@@ -37,25 +45,28 @@ function rowConfig(c) {
     instance_id: c.instance_id ? String(c.instance_id) : null,
     token: c.api_token_encrypted ? decryptKnjproValue(c.api_token_encrypted) : null,
     webhook_url: c.webhook_url || null,
-    webhook_secret: c.webhook_secret_encrypted ? decryptKnjproValue(c.webhook_secret_encrypted) : null
+    webhook_secret: c.webhook_secret_encrypted ? decryptKnjproValue(c.webhook_secret_encrypted) : null,
+    commercial_phone: normalizeKnjproPhone(c.commercial_phone || process.env.KNJPRO_COMMERCIAL_PHONE)
   };
 }
 
 export async function knjproCompanyConfig(companyId) {
-  try {
-    const r = await query(
-      'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE company_id=$1',
-      [companyId]);
-    if (r.rowCount) return rowConfig(r.rows[0]);
-  } catch (e) {
-    if (e?.code === '42703') {
-      // Messaging columns not applied yet (scripts/knjpro-messaging.sql):
-      // fall back to the admin-only columns so existing config keeps working.
-      const r = await query(
-        'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled FROM public.crm_knjpro_settings WHERE company_id=$1',
-        [companyId]).catch(err => { if (err?.code === '42P01') return {rowCount: 0, rows: []}; throw err; });
+  // Newest columns first; each fallback keeps older manual SQL states working
+  // (scripts/knjpro.sql -> knjpro-messaging.sql -> knjpro-parity.sql).
+  const attempts = [
+    'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE company_id=$1',
+    'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE company_id=$1',
+    'SELECT knj_company_id,bot_id,instance_id,api_token_encrypted,enabled FROM public.crm_knjpro_settings WHERE company_id=$1'
+  ];
+  for (const sql of attempts) {
+    try {
+      const r = await query(sql, [companyId]);
       if (r.rowCount) return rowConfig(r.rows[0]);
-    } else if (e?.code !== '42P01') throw e;
+      break;
+    } catch (e) {
+      if (e?.code === '42P01') break;
+      if (e?.code !== '42703') throw e;
+    }
   }
   if (process.env.KNJPRO_CRM_COMPANY_ID && String(companyId) === process.env.KNJPRO_CRM_COMPANY_ID) {
     return {
@@ -65,7 +76,8 @@ export async function knjproCompanyConfig(companyId) {
       instance_id: process.env.KNJPRO_INSTANCE_ID || null,
       token: process.env.KNJPRO_API_TOKEN || null,
       webhook_url: process.env.KNJPRO_WEBHOOK_URL || null,
-      webhook_secret: process.env.KNJPRO_WEBHOOK_SECRET || null
+      webhook_secret: process.env.KNJPRO_WEBHOOK_SECRET || null,
+      commercial_phone: normalizeKnjproPhone(process.env.KNJPRO_COMMERCIAL_PHONE)
     };
   }
   return null;
@@ -94,84 +106,342 @@ export async function selectedWhatsappProvider(companyId) {
 
 export const knjproExternalId = (instanceId, messageId) => 'knjpro:' + instanceId + ':' + messageId;
 
-// Send one text message through KNJ. Returns the CRM external_id to store.
-// Throws coded errors (knjpro_not_configured / knjpro_http_<status>) so batch
-// workers can record a stable error_code without leaking provider bodies.
-export async function sendKnjproText(companyId, phone, text) {
+async function readyClient(companyId) {
   const cfg = await knjproCompanyConfig(companyId);
   if (!knjproMessagingReady(cfg)) throw Object.assign(new Error('knjpro_not_configured'), {status: 503});
-  const number = String(phone || '').replace(/^\+/, '');
-  if (!/^\d{8,15}$/.test(number)) throw new Error('invalid_phone');
+  return {cfg, client: createKnjproClient({token: cfg.token})};
+}
+const codedSendError = e => {
+  if (e?.status === 503) return e;
+  if (e?.status) return Object.assign(new Error('knjpro_http_' + e.status), {status: 502});
+  return e;
+};
+
+// Send one message through KNJ. Returns the CRM external_id to store.
+// Throws coded errors (knjpro_not_configured / knjpro_http_<status>) so batch
+// workers can record a stable error_code without leaking provider bodies.
+export async function sendKnjproMessage(companyId, message) {
+  const {cfg, client} = await readyClient(companyId);
+  const number = normalizeKnjproPhone(message?.to);
+  if (!number) throw new Error('invalid_phone');
   let result;
   try {
-    result = await createKnjproClient({token: cfg.token}).sendMessage(cfg.instance_id, {to: number, type: 'text', text});
-  } catch (e) {
-    if (e?.status) throw Object.assign(new Error('knjpro_http_' + e.status), {status: 502});
-    throw e;
-  }
+    result = await client.sendMessage(cfg.instance_id, {...message, to: number});
+  } catch (e) { throw codedSendError(e); }
   const messageId = result?.data?.id;
   return messageId === undefined || messageId === null ? null : knjproExternalId(cfg.instance_id, messageId);
 }
+export const sendKnjproText = (companyId, phone, text) =>
+  sendKnjproMessage(companyId, {to: phone, type: 'text', text});
+export const sendKnjproMedia = (companyId, phone, media) =>
+  sendKnjproMessage(companyId, {to: phone, ...media});
 
-// --- Inbound webhook -------------------------------------------------------
-
-async function configByInstance(instanceId) {
+// Insert an outbound KNJ message row, tagging its origin (human/ai/campaign/
+// reminder/followup) when scripts/knjpro-parity.sql has been applied. If a
+// message.sent echo raced ahead of this insert, claim the row for the human
+// sender instead of duplicating or mislabelling it as bot.
+export async function insertKnjproOutboundMessage(
+  {conversationId, senderId = null, body, externalId = null, origin = null}, queryFn = query) {
   try {
-    const r = await query(
-      'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true',
-      [instanceId]);
-    if (r.rowCount) return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+    const saved = await queryFn(
+      `INSERT INTO messages(conversation_id,sender_id,direction,body,external_id,knjpro_origin)
+       VALUES($1,$2,'outbound',$3,$4,$5)
+       ON CONFLICT (external_id) WHERE external_id IS NOT NULL
+       DO UPDATE SET sender_id=COALESCE(messages.sender_id,EXCLUDED.sender_id),
+                     knjpro_origin=COALESCE(EXCLUDED.knjpro_origin,messages.knjpro_origin)
+       RETURNING *`,
+      [conversationId, senderId, body, externalId, origin]);
+    return saved.rows[0] || null;
   } catch (e) {
-    if (!missingTableOrColumn(e)) throw e;
-    return null; // messaging SQL not applied: no secret to verify against
+    if (e?.code !== '42703') throw e; // knjpro_origin column not applied yet
+    const saved = await queryFn(
+      `INSERT INTO messages(conversation_id,sender_id,direction,body,external_id)
+       VALUES($1,$2,'outbound',$3,$4)
+       ON CONFLICT (external_id) WHERE external_id IS NOT NULL
+       DO UPDATE SET sender_id=COALESCE(messages.sender_id,EXCLUDED.sender_id)
+       RETURNING *`,
+      [conversationId, senderId, body, externalId]);
+    return saved.rows[0] || null;
   }
-  if (process.env.KNJPRO_CRM_COMPANY_ID && process.env.KNJPRO_INSTANCE_ID === String(instanceId)) {
-    const cfg = await knjproCompanyConfig(process.env.KNJPRO_CRM_COMPANY_ID);
-    if (cfg) return {company_id: process.env.KNJPRO_CRM_COMPANY_ID, ...cfg};
-  }
-  return null;
 }
 
-async function storeInboundMessage(companyId, event) {
-  const external = knjproExternalId(event.instance_id, event.message_id);
-  const existing = await query('SELECT id FROM messages WHERE external_id=$1', [external]);
-  if (existing.rowCount) return false; // idempotent by message.id
-  let contact = await query('SELECT id FROM contacts WHERE company_id=$1 AND phone=$2 LIMIT 1', [companyId, event.phone]);
+// --- Contact / conversation identity ---------------------------------------
+// Find-or-create the contact by normalized phone (any formatting variant, so
+// no duplicates), refresh placeholder names from pushName without ever
+// overwriting a manually edited name, and find-or-create the WhatsApp
+// conversation (reusing an existing Evolution/BuilderBot thread for the same
+// contact, without touching its external_id).
+export async function ensureKnjproContactConversation(companyId, {phone, name}, queryFn = query) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return null;
+  const pushName = cleanKnjproName(name, normalized);
+  let contact = await queryFn(
+    `SELECT id,name,phone,custom_fields->>'whatsapp_push_name' AS push_name FROM contacts
+     WHERE company_id=$1 AND regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($2::text[])
+     ORDER BY created_at LIMIT 1`,
+    [companyId, knjproPhoneVariants(normalized)]);
   if (!contact.rowCount) {
-    contact = await query("INSERT INTO contacts(company_id,name,phone,source) VALUES($1,$2,$3,'whatsapp') RETURNING id",
-      [companyId, event.name, event.phone]);
-  }
-  let conversation = await query(
-    "SELECT id FROM conversations WHERE company_id=$1 AND channel='whatsapp' AND (external_id=$2 OR contact_id=$3) LIMIT 1",
-    [companyId, event.phone, contact.rows[0].id]);
-  if (!conversation.rowCount) {
-    conversation = await query(
-      "INSERT INTO conversations(company_id,contact_id,channel,external_id) VALUES($1,$2,'whatsapp',$3) RETURNING id",
-      [companyId, contact.rows[0].id, event.phone]);
-  }
-  const saved = await query(
-    'INSERT INTO messages(conversation_id,direction,body,external_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id',
-    [conversation.rows[0].id, event.direction, event.body, external]);
-  if (saved.rowCount) {
-    if (event.direction === 'inbound') {
-      await query('UPDATE conversations SET unread_count=COALESCE(unread_count,0)+1,updated_at=now() WHERE id=$1', [conversation.rows[0].id]);
-    } else {
-      await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [conversation.rows[0].id]);
+    contact = await queryFn(
+      `INSERT INTO contacts(company_id,name,phone,source,custom_fields)
+       VALUES($1,$2,$3,'whatsapp',$4::jsonb) RETURNING id,name,phone`,
+      [companyId, pushName || normalized, normalized,
+       JSON.stringify(pushName ? {whatsapp_push_name: pushName} : {})]);
+  } else {
+    const row = contact.rows[0];
+    if (row.phone !== normalized) {
+      // Same subscriber, different formatting (or BR/AR mobile "9"): store the
+      // real normalized number KNJ reported.
+      await queryFn('UPDATE contacts SET phone=$2,updated_at=now() WHERE id=$1 AND company_id=$3',
+        [row.id, normalized, companyId]);
+    }
+    if (pushName && shouldUpdateKnjproContactName(row.name, normalized, pushName, row.push_name)) {
+      await queryFn('UPDATE contacts SET name=$2,updated_at=now() WHERE id=$1 AND company_id=$3',
+        [row.id, pushName, companyId]);
+    }
+    if (pushName && row.push_name !== pushName) {
+      await queryFn(
+        `UPDATE contacts SET custom_fields=coalesce(custom_fields,'{}'::jsonb) ||
+           jsonb_build_object('whatsapp_push_name',$2::text) WHERE id=$1 AND company_id=$3`,
+        [row.id, pushName, companyId]);
     }
   }
-  return Boolean(saved.rowCount);
+  const contactId = contact.rows[0].id;
+  let conversation = await queryFn(
+    `SELECT id,assignee_id FROM conversations
+     WHERE company_id=$1 AND channel='whatsapp' AND contact_id=$2
+     ORDER BY (external_id=$3) DESC, updated_at DESC LIMIT 1`,
+    [companyId, contactId, normalized]);
+  if (!conversation.rowCount) {
+    conversation = await queryFn(
+      "INSERT INTO conversations(company_id,contact_id,channel,external_id) VALUES($1,$2,'whatsapp',$3) RETURNING id,assignee_id",
+      [companyId, contactId, normalized]);
+    // Same routing parity as Evolution inbound: Round Robin when enabled.
+    try {
+      await queryFn('SELECT public.crm_assign_round_robin($1,$2)', [companyId, conversation.rows[0].id]);
+      const assigned = await queryFn('SELECT assignee_id FROM conversations WHERE id=$1', [conversation.rows[0].id]);
+      if (assigned.rows[0]?.assignee_id) {
+        conversation.rows[0].assignee_id = assigned.rows[0].assignee_id;
+        await queryFn('UPDATE contacts SET owner_id=COALESCE(owner_id,$2) WHERE id=$1 AND company_id=$3',
+          [contactId, assigned.rows[0].assignee_id, companyId]);
+      }
+    } catch { /* round robin is optional; unassigned stays visible to managers */ }
+  }
+  return {contact_id: contactId, conversation_id: conversation.rows[0].id,
+          assignee_id: conversation.rows[0].assignee_id || null, phone: normalized};
 }
 
-async function storeStatusUpdate(event) {
+// Store one normalized KNJ event (inbound, bot outbound or status echo).
+// Idempotent by external_id='knjpro:{instance}:{message_id}'.
+export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true} = {}) {
+  if (!event?.phone) return {stored: false};
+  const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
+  if (!identity) return {stored: false};
+  const external = knjproExternalId(event.instance_id, event.message_id);
+  let saved;
+  try {
+    saved = await queryFn(
+      `INSERT INTO messages(conversation_id,direction,body,external_id,knjpro_origin,created_at)
+       VALUES($1,$2,$3,$4,$5,COALESCE($6::timestamptz,now()))
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [identity.conversation_id, event.direction, event.body, external, event.origin || null, event.created_at || null]);
+  } catch (e) {
+    if (e?.code !== '42703') throw e;
+    saved = await queryFn(
+      `INSERT INTO messages(conversation_id,direction,body,external_id,created_at)
+       VALUES($1,$2,$3,$4,COALESCE($5::timestamptz,now()))
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [identity.conversation_id, event.direction, event.body, external, event.created_at || null]);
+  }
+  if (event.status) await storeKnjproStatus(event, queryFn);
+  if (saved.rowCount) {
+    const unread = countUnread && event.direction === 'inbound' ? 1 : 0;
+    await queryFn(
+      `UPDATE conversations SET unread_count=COALESCE(unread_count,0)+$2,
+         updated_at=GREATEST(updated_at,COALESCE($3::timestamptz,now())) WHERE id=$1`,
+      [identity.conversation_id, unread, event.created_at || null]);
+  }
+  return {stored: Boolean(saved.rowCount), ...identity};
+}
+
+export async function storeKnjproStatus(event, queryFn = query) {
   if (!event.status) return false;
   try {
-    const r = await query('UPDATE messages SET delivery_status=$2 WHERE external_id=$1 RETURNING id',
+    const r = await queryFn('UPDATE messages SET delivery_status=$2 WHERE external_id=$1 RETURNING id',
       [knjproExternalId(event.instance_id, event.message_id), event.status]);
     return Boolean(r.rowCount);
   } catch (e) {
     if (e?.code === '42703') return false; // delivery_status column not applied yet
     throw e;
   }
+}
+
+// --- Per-conversation AI pause (human takeover) -----------------------------
+// Contract with knj-bot-cloud (see docs/knjpro-messaging.md):
+//   PATCH /instances/{id}/conversations/{phone}/ai {ai_enabled, paused_until}
+//   GET   /instances/{id}/conversations/{phone}/ai -> {data:{ai_enabled,...}}
+// While paused KNJ must not generate AI replies or follow-ups for that phone
+// (checked at dispatch time, cancelling anything already queued), so the
+// human answering from the CRM is the only responder. Local state is kept in
+// crm_knjpro_contact_ai (scripts/knjpro-parity.sql); if the KNJ endpoint is
+// not deployed yet (404/501) the desired state is recorded with
+// remote_applied=false and surfaced honestly instead of pretending it paused.
+async function readLocalAiState(companyId, phone, queryFn = query) {
+  try {
+    const r = await queryFn(
+      'SELECT paused,paused_until,remote_applied,updated_at FROM public.crm_knjpro_contact_ai WHERE company_id=$1 AND phone=$2',
+      [companyId, phone]);
+    return r.rowCount ? {...r.rows[0], table_missing: false} : {paused: null, remote_applied: false, table_missing: false};
+  } catch (e) {
+    if (missingTableOrColumn(e)) return {paused: null, remote_applied: false, table_missing: true};
+    throw e;
+  }
+}
+async function writeLocalAiState(companyId, phone, paused, remoteApplied, userId, queryFn = query) {
+  try {
+    const r = await queryFn(
+      `INSERT INTO public.crm_knjpro_contact_ai(company_id,phone,paused,remote_applied,updated_by)
+       VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT(company_id,phone) DO UPDATE SET paused=EXCLUDED.paused,
+         remote_applied=EXCLUDED.remote_applied,updated_by=EXCLUDED.updated_by,updated_at=now()
+       RETURNING paused,paused_until,remote_applied,updated_at`,
+      [companyId, phone, paused, remoteApplied, userId || null]);
+    return {...r.rows[0], table_missing: false};
+  } catch (e) {
+    if (missingTableOrColumn(e)) return {paused, remote_applied: remoteApplied, table_missing: true};
+    throw e;
+  }
+}
+
+export async function getKnjproAiState(companyId, phone, {queryFn = query, client = null, cfg = null} = {}) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return {paused: null, remote_applied: false, error: 'invalid_phone'};
+  const local = await readLocalAiState(companyId, normalized, queryFn);
+  // Reconcile with KNJ when reachable so the toggle reflects reality even if
+  // the pause was changed from the KNJ panel.
+  try {
+    const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
+    const remote = await ready.client.getConversationAi(ready.cfg.instance_id, normalized);
+    const data = remote?.data || {};
+    if (typeof data.ai_enabled === 'boolean') {
+      const paused = !data.ai_enabled;
+      const saved = await writeLocalAiState(companyId, normalized, paused, true, null, queryFn);
+      return {...saved, paused, remote_applied: true, paused_until: data.paused_until || saved.paused_until || null};
+    }
+  } catch { /* endpoint not deployed yet or KNJ unreachable: local state wins */ }
+  return local;
+}
+
+export async function setKnjproAiPaused(companyId, phone, paused, userId,
+  {queryFn = query, client = null, cfg = null} = {}) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) throw Object.assign(new Error('invalid_phone'), {status: 400});
+  const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
+  try {
+    await ready.client.setConversationAi(ready.cfg.instance_id, normalized,
+      {ai_enabled: !paused, paused_until: null});
+  } catch (e) {
+    if (e?.status === 404 || e?.status === 501) {
+      const saved = await writeLocalAiState(companyId, normalized, paused, false, userId, queryFn);
+      return {...saved, paused, remote_applied: false, code: 'knjpro_ai_pause_unsupported'};
+    }
+    throw codedSendError(e);
+  }
+  const saved = await writeLocalAiState(companyId, normalized, paused, true, userId, queryFn);
+  return {...saved, paused, remote_applied: true};
+}
+
+// A human replying from Conversaciones takes over: pause the AI first so
+// there is never a double AI+human response. If KNJ cannot apply the pause
+// yet (endpoint missing) the human message still goes out and the desired
+// pause is recorded; any other KNJ failure blocks the send rather than
+// risking a double reply.
+export async function ensureKnjproAiPausedForHuman(companyId, phone, userId, deps = {}) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return {paused: null, remote_applied: false};
+  const local = await readLocalAiState(companyId, normalized, deps.queryFn || query);
+  if (local.paused === true && local.remote_applied === true) return local;
+  return setKnjproAiPaused(companyId, normalized, true, userId, deps);
+}
+
+// --- History sync ------------------------------------------------------------
+// Pull conversations/messages from KNJ so bot replies, names and numbers are
+// visible even if a webhook was missed. Idempotent by message id; old inbound
+// messages do not inflate unread counts.
+export async function syncKnjproHistory(companyId, {queryFn = query, client = null, cfg = null,
+  maxConversations = 50, messagesPerConversation = 100} = {}) {
+  const ready = cfg && client ? {cfg, client} : await readyClient(companyId);
+  let conversations = 0, messages = 0, stored = 0, after;
+  while (conversations < maxConversations) {
+    const page = await ready.client.listConversations(ready.cfg.instance_id,
+      {limit: Math.min(100, maxConversations - conversations), after});
+    const rows = Array.isArray(page?.data) ? page.data : [];
+    if (!rows.length) break;
+    for (const row of rows) {
+      const identity = normalizeKnjproHistoryConversation(row);
+      if (!identity) continue;
+      conversations++;
+      await ensureKnjproContactConversation(companyId, identity, queryFn);
+      const history = await ready.client.listConversationMessages(
+        ready.cfg.instance_id, identity.phone, {limit: messagesPerConversation});
+      const items = (Array.isArray(history?.data) ? history.data : [])
+        .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, identity.phone, identity.name))
+        .filter(Boolean)
+        .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+      for (const event of items) {
+        messages++;
+        const result = await storeKnjproEvent(companyId, event, {queryFn, countUnread: false});
+        if (result.stored) stored++;
+      }
+    }
+    after = page?.pagination?.next_after;
+    if (!after) break;
+  }
+  return {conversations, messages, stored};
+}
+
+const syncThrottle = new Map();
+export async function syncKnjproConversation(companyId, phone, deps = {}) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return {stored: 0, skipped: 'invalid_phone'};
+  const throttleKey = companyId + ':' + normalized;
+  if (Date.now() - (syncThrottle.get(throttleKey) || 0) < 30000) return {stored: 0, skipped: 'throttled'};
+  syncThrottle.set(throttleKey, Date.now());
+  const ready = deps.cfg && deps.client ? deps : await readyClient(companyId);
+  const history = await ready.client.listConversationMessages(ready.cfg.instance_id, normalized, {limit: 100});
+  const items = (Array.isArray(history?.data) ? history.data : [])
+    .map(item => normalizeKnjproHistoryMessage(item, ready.cfg.instance_id, normalized, null))
+    .filter(Boolean)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+  let stored = 0;
+  for (const event of items) {
+    const result = await storeKnjproEvent(companyId, event, {queryFn: deps.queryFn || query, countUnread: false});
+    if (result.stored) stored++;
+  }
+  return {messages: items.length, stored};
+}
+
+// --- Inbound webhook ---------------------------------------------------------
+
+async function configByInstance(instanceId) {
+  const attempts = [
+    'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true',
+    'SELECT company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted FROM public.crm_knjpro_settings WHERE instance_id=$1 AND enabled=true'
+  ];
+  for (const sql of attempts) {
+    try {
+      const r = await query(sql, [instanceId]);
+      if (r.rowCount) return {company_id: r.rows[0].company_id, ...rowConfig(r.rows[0])};
+      break;
+    } catch (e) {
+      if (e?.code === '42P01') return null;
+      if (e?.code !== '42703') throw e;
+    }
+  }
+  if (process.env.KNJPRO_CRM_COMPANY_ID && process.env.KNJPRO_INSTANCE_ID === String(instanceId)) {
+    const cfg = await knjproCompanyConfig(process.env.KNJPRO_CRM_COMPANY_ID);
+    if (cfg) return {company_id: process.env.KNJPRO_CRM_COMPANY_ID, ...cfg};
+  }
+  return null;
 }
 
 // Public endpoint; HMAC signature with the per-company secret is the only
@@ -184,7 +454,7 @@ export function registerKnjproWebhook(app) {
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body ?? {}));
       let payload;
       try { payload = JSON.parse(rawBody.toString('utf8')); } catch { return res.sendStatus(400); }
-      const instanceId = String(payload?.instance_id ?? '');
+      const instanceId = String(payload?.instance_id ?? payload?.instanceId ?? '');
       const cfg = NUM.test(instanceId) ? await configByInstance(instanceId) : null;
       if (!cfg || !cfg.webhook_secret ||
           !verifyKnjproSignature(cfg.webhook_secret, rawBody, req.headers['x-knj-signature'])) {
@@ -195,11 +465,18 @@ export function registerKnjproWebhook(app) {
       const event = normalizeKnjproWebhook(payload);
       if (!event) return res.status(202).json({received: true, synced: false});
       if (event.event === 'message.status') {
-        const updated = await storeStatusUpdate(event);
+        // Status for a message we have not stored yet (e.g. bot reply whose
+        // message.sent was missed): store it first when the payload carries
+        // enough identity/body, then apply the status.
+        let updated = await storeKnjproStatus(event);
+        if (!updated && event.phone && event.body && !/^\[WhatsApp /.test(event.body)) {
+          const result = await storeKnjproEvent(cfg.company_id, event, {countUnread: false});
+          updated = result.stored || await storeKnjproStatus(event);
+        }
         return res.status(202).json({received: true, updated});
       }
-      const synced = await storeInboundMessage(cfg.company_id, event);
-      return res.status(202).json({received: true, synced});
+      const result = await storeKnjproEvent(cfg.company_id, event);
+      return res.status(202).json({received: true, synced: result.stored});
     } catch (e) {
       console.error('[KNJ webhook] failed', {code: e?.code, message: String(e?.message || e).slice(0, 140)});
       return res.sendStatus(500);
@@ -207,37 +484,167 @@ export function registerKnjproWebhook(app) {
   });
 }
 
-// Conversation send, mirroring builderbot-send/evolution-send.
+// --- Conversation routes (provider='knjpro' only) ----------------------------
+
+const MEDIA_BY_MIME = {
+  'application/pdf': 'document', 'image/jpeg': 'image', 'image/png': 'image',
+  'image/webp': 'image', 'audio/mpeg': 'audio', 'audio/ogg': 'audio',
+  'audio/mp4': 'audio', 'audio/webm': 'audio', 'video/mp4': 'video'
+};
+const mediaSignatureOk = (mime, bytes) => ({
+  'application/pdf': bytes.subarray(0, 5).toString() === '%PDF-',
+  'image/jpeg': bytes[0] === 255 && bytes[1] === 216,
+  'image/png': bytes.subarray(0, 4).equals(Buffer.from([137, 80, 78, 71])),
+  'image/webp': bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP',
+  'audio/mpeg': bytes.subarray(0, 3).toString() === 'ID3' || bytes[0] === 255,
+  'audio/ogg': bytes.subarray(0, 4).toString() === 'OggS',
+  'audio/mp4': bytes.toString('ascii', 4, 8) === 'ftyp',
+  'audio/webm': bytes.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163])),
+  'video/mp4': bytes.toString('ascii', 4, 8) === 'ftyp'
+}[mime] === true);
+
 export function registerKnjproSend(app, auth) {
   const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-  app.post('/api/conversations/:id/knjpro-send', auth, wrap(async (req, res) => {
-    if ((await selectedWhatsappProvider(req.user.company_id)) !== 'knjpro') {
-      return res.status(409).json({error: 'KNJ BOT CLOUD no es el proveedor activo'});
-    }
-    const body = req.body?.body;
-    if (typeof body !== 'string' || !body.trim() || body.length > 4096) return res.status(400).json({error: 'Mensaje inválido'});
+  const uuid = s => typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
+  async function conversationForUser(req) {
     const args = [req.params.id, req.user.company_id, ...(req.user.role === 'agent' ? [req.user.id] : [])];
     const c = await query(
-      "SELECT c.id,co.phone FROM conversations c JOIN contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'" +
+      `SELECT c.id,c.contact_id,co.phone,co.name AS contact_name
+       FROM conversations c JOIN contacts co ON co.id=c.contact_id AND co.company_id=c.company_id
+       WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'` +
       (req.user.role === 'agent' ? ' AND c.assignee_id=$3' : ''), args);
-    if (!c.rowCount) return res.sendStatus(404);
-    const number = String(c.rows[0].phone || '').replace(/\D/g, '');
-    if (!/^\d{8,15}$/.test(number)) return res.status(400).json({error: 'Número de contacto inválido'});
+    return c.rows[0] || null;
+  }
+  async function requireKnjproProvider(req, res) {
+    if ((await selectedWhatsappProvider(req.user.company_id)) !== 'knjpro') {
+      res.status(409).json({error: 'KNJ BOT CLOUD no es el proveedor activo'});
+      return false;
+    }
+    return true;
+  }
+  async function optedOut(req, contactId) {
     const consent = await query(
-      "SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=(SELECT contact_id FROM conversations WHERE id=$2 AND company_id=$1) AND channel='whatsapp'",
-      [req.user.company_id, req.params.id]);
-    if (consent.rows[0]?.opted_in === false) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+      "SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=$2 AND channel='whatsapp'",
+      [req.user.company_id, contactId]);
+    return consent.rows[0]?.opted_in === false;
+  }
+  const sendError = (res, e) => e?.status === 503
+    ? res.status(503).json({error: 'KNJ BOT CLOUD no está configurado para esta empresa'})
+    : res.status(502).json({error: 'KNJ BOT CLOUD rechazó el mensaje'});
+
+  // Human text send. Pauses the AI first (takeover, no double reply).
+  app.post('/api/conversations/:id/knjpro-send', auth, wrap(async (req, res) => {
+    if (!await requireKnjproProvider(req, res)) return;
+    const body = req.body?.body;
+    if (typeof body !== 'string' || !body.trim() || body.length > 4096) return res.status(400).json({error: 'Mensaje inválido'});
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const number = normalizeKnjproPhone(c.phone);
+    if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
+    if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+    let ai;
+    try { ai = await ensureKnjproAiPausedForHuman(req.user.company_id, number, req.user.id); }
+    catch (e) { return res.status(502).json({error: 'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta'}); }
+    let external;
+    try { external = await sendKnjproText(req.user.company_id, number, body.trim()); }
+    catch (e) { return sendError(res, e); }
+    const saved = await insertKnjproOutboundMessage(
+      {conversationId: req.params.id, senderId: req.user.id, body: body.trim(), externalId: external, origin: 'human'});
+    await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
+    res.status(201).json({...saved, ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
+  }));
+
+  // Human media send: finishes the shared chunked upload (media-start/chunk)
+  // through KNJ instead of Evolution. KNJ fetches the signed public URL.
+  app.post('/api/conversations/:id/knjpro-media-finish/:mediaId', auth, wrap(async (req, res) => {
+    if (!uuid(req.params.mediaId)) return res.sendStatus(404);
+    if (!await requireKnjproProvider(req, res)) return;
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const number = normalizeKnjproPhone(c.phone);
+    if (!number) return res.status(400).json({error: 'Número de contacto inválido'});
+    if (await optedOut(req, c.contact_id)) return res.status(409).json({error: 'El contacto rechazó recibir mensajes de WhatsApp'});
+    const x = await query(
+      "SELECT id,mime,filename,content FROM crm_chat_media WHERE id=$1 AND company_id=$2 AND conversation_id=$3 AND uploaded_by=$4 AND status='uploading'",
+      [req.params.mediaId, req.user.company_id, req.params.id, req.user.id]);
+    if (!x.rowCount) return res.sendStatus(404);
+    const m = x.rows[0], bytes = m.content;
+    if (!MEDIA_BY_MIME[m.mime] || !bytes.length || !mediaSignatureOk(m.mime, bytes)) {
+      return res.status(400).json({error: 'Archivo vacío o inválido'});
+    }
+    const origin = String(process.env.PUBLIC_APP_URL ||
+      (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : '')).replace(/\/$/, '');
+    if (!origin.startsWith('https://')) return res.status(503).json({error: 'PUBLIC_APP_URL HTTPS requerido para enviar multimedia por KNJ'});
+    let ai;
+    try { ai = await ensureKnjproAiPausedForHuman(req.user.company_id, number, req.user.id); }
+    catch (e) { return res.status(502).json({error: 'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta'}); }
+    const caption = String(req.body?.caption || '').slice(0, 1000);
+    const mediaBody = (caption ? caption + '\n' : '') +
+      '[CRM_MEDIA:' + MEDIA_BY_MIME[m.mime] + ':/api/conversations/' + req.params.id + '/media/' + m.id + ':' + m.filename + ']';
+    const pending = await insertKnjproOutboundMessage(
+      {conversationId: req.params.id, senderId: req.user.id,
+       body: '⏳ Envío pendiente de confirmación\n' + mediaBody, origin: 'human'});
+    await query("UPDATE crm_chat_media SET status='ready' WHERE id=$1 AND company_id=$2", [m.id, req.user.company_id]);
+    await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
     let external;
     try {
-      external = await sendKnjproText(req.user.company_id, number, body.trim());
+      external = await sendKnjproMedia(req.user.company_id, number, {
+        type: MEDIA_BY_MIME[m.mime],
+        media_url: origin + signedMediaPath('chat', m.id),
+        caption: caption || undefined, filename: m.filename, mimetype: m.mime
+      });
     } catch (e) {
-      if (e?.status === 503) return res.status(503).json({error: 'KNJ BOT CLOUD no está configurado para esta empresa'});
-      return res.status(502).json({error: 'KNJ BOT CLOUD rechazó el mensaje'});
+      await query('UPDATE messages SET body=$2 WHERE id=$1',
+        [pending.id, '❌ KNJ rechazó el archivo\n' + mediaBody]);
+      return sendError(res, e);
     }
-    const saved = await query(
-      "INSERT INTO messages(conversation_id,sender_id,direction,body,external_id) VALUES($1,$2,'outbound',$3,$4) ON CONFLICT DO NOTHING RETURNING *",
-      [req.params.id, req.user.id, body.trim(), external]);
-    await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.params.id]);
-    res.status(201).json(saved.rows[0] || {sent: true, external_id: external});
+    const updated = await query('UPDATE messages SET body=$2,external_id=$3 WHERE id=$1 RETURNING *',
+      [pending.id, mediaBody, external]);
+    res.status(201).json({...updated.rows[0], ai_paused: ai.paused, ai_remote_applied: ai.remote_applied});
+  }));
+
+  // Per-conversation AI pause toggle (human takeover). Agents may toggle
+  // their assigned conversations; managers/owners any.
+  app.get('/api/conversations/:id/knjpro-ai', auth, wrap(async (req, res) => {
+    if (!await requireKnjproProvider(req, res)) return;
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const number = normalizeKnjproPhone(c.phone);
+    if (!number) return res.json({paused: null, remote_applied: false, provider: 'knjpro',
+      error: 'No se identificó un número WhatsApp válido para este contacto'});
+    const state = await getKnjproAiState(req.user.company_id, number);
+    res.json({paused: state.paused, paused_until: state.paused_until || null,
+      remote_applied: state.remote_applied === true, updated_at: state.updated_at || null,
+      provider: 'knjpro', chat_provider: 'knjpro', method: 'conversation_ai'});
+  }));
+  app.put('/api/conversations/:id/knjpro-ai', auth, wrap(async (req, res) => {
+    if (typeof req.body?.paused !== 'boolean') return res.sendStatus(400);
+    if (!await requireKnjproProvider(req, res)) return;
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const number = normalizeKnjproPhone(c.phone);
+    if (!number) return res.status(409).json({error: 'No se pudo identificar un número WhatsApp válido. Revisá el teléfono del contacto.'});
+    try {
+      const state = await setKnjproAiPaused(req.user.company_id, number, req.body.paused, req.user.id);
+      res.status(state.remote_applied ? 200 : 202).json({ok: true, paused: state.paused,
+        remote_applied: state.remote_applied, code: state.code || null,
+        provider: 'knjpro', chat_provider: 'knjpro', method: 'conversation_ai',
+        ...(state.remote_applied ? {} : {warning: 'KNJ todavía no expone la pausa por conversación; quedó registrada en el CRM y se aplicará cuando el endpoint esté disponible.'})});
+    } catch (e) { return sendError(res, e); }
+  }));
+
+  // Refresh this conversation from KNJ history (bot replies, name, number)
+  // when it is opened, in case a webhook was missed. Throttled server-side.
+  app.post('/api/conversations/:id/knjpro-sync', auth, wrap(async (req, res) => {
+    if (!await requireKnjproProvider(req, res)) return;
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    try {
+      const result = await syncKnjproConversation(req.user.company_id, c.phone);
+      res.json({ok: true, ...result});
+    } catch (e) { return sendError(res, e); }
   }));
 }
+
+export {knjproInstanceState};

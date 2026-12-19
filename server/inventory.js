@@ -3,6 +3,8 @@ import {signedMediaPath,mediaAuthorized} from './media-access.js';
 import {Router} from 'express';
 import {query} from './db.js';
 import {isIP} from 'node:net';
+import {selectedWhatsappProvider,sendKnjproMedia,ensureKnjproAiPausedForHuman,insertKnjproOutboundMessage} from './knjpro-messaging.js';
+import {normalizeKnjproPhone} from './knjpro.js';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const editor=(req,res,next)=>['owner','manager'].includes(req.user.role)?next():res.status(403).json({error:'Only managers may modify inventory'});
 const kinds=['product','vehicle','property','service'],statuses=['available','reserved','sold','inactive'];
@@ -67,6 +69,46 @@ export function registerInventoryRoutes(app,auth){
  r.post('/conversations/:id/inventory-send',wrap(async(req,res)=>{
  const ids=req.body?.item_ids,locale=['es','pt','en'].includes(req.body?.lang)?req.body.lang:'pt';
  if(!Array.isArray(ids)||ids.length<1||ids.length>8||new Set(ids).size!==ids.length||!ids.every(uuid))return res.status(400).json({error:'Select 1 to 8 different inventory items'});
+ // KNJ provider: same inventory photos/captions, sent as KNJ media messages.
+ // The Evolution path below is unchanged for every other provider.
+ if((await selectedWhatsappProvider(req.user.company_id).catch(()=>'evolution'))==='knjpro'){
+  const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
+  const convo=await query("SELECT c.id,c.contact_id,co.phone FROM conversations c JOIN contacts co ON co.id=c.contact_id AND co.company_id=c.company_id WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'"+(req.user.role==='agent'?' AND c.assignee_id=$3':''),args);
+  if(!convo.rowCount)return res.status(404).json({error:'WhatsApp conversation unavailable'});
+  const number=normalizeKnjproPhone(convo.rows[0].phone);
+  if(!number)return res.status(409).json({error:'Conversation has no verified WhatsApp phone number'});
+  const consent=await query("SELECT opted_in FROM crm_contact_consents WHERE company_id=$1 AND contact_id=$2 AND channel='whatsapp'",[req.user.company_id,convo.rows[0].contact_id]);
+  if(consent.rows[0]?.opted_in===false)return res.status(409).json({error:'El contacto rechazó recibir mensajes de WhatsApp'});
+  const items=await query('SELECT * FROM crm_inventory_items WHERE company_id=$1 AND id=ANY($2::uuid[])'+(req.user.role==='owner'?'':' AND created_by=$3'),itemArgs(req,req.user.company_id,ids));
+  if(items.rowCount!==ids.length)return res.status(404).json({error:'One or more inventory items unavailable'});
+  const origin=String(process.env.PUBLIC_APP_URL||(process.env.VERCEL_PROJECT_PRODUCTION_URL?'https://'+process.env.VERCEL_PROJECT_PRODUCTION_URL:'')).replace(/\/$/,'');
+  const contact=await query('SELECT whatsapp_url FROM crm_inventory_contact_settings WHERE company_id=$1',[req.user.company_id]);const contactUrl=contact.rows[0]?.whatsapp_url||'';
+  try{await ensureKnjproAiPausedForHuman(req.user.company_id,number,req.user.id)}
+  catch{return res.status(502).json({error:'No se pudo pausar la IA KNJ antes de responder; no se envió para evitar doble respuesta',sent:[]})}
+  const byId=new Map(items.rows.map(x=>[x.id,x]));const sent=[];
+  for(const id of ids){const item=byId.get(id);if(item.status==='inactive')return res.status(409).json({error:'Inactive item cannot be sent',sent});
+   const body=renderItem(item,locale,contactUrl);const photos=photosOf(item);
+   if(!photos.length||!photos.every(x=>publicImage(x)||/^\/api\/public\/inventory-image\/[0-9a-f-]{36}$/i.test(x)))return res.status(422).json({error:'Este artículo no tiene una fotografía HTTPS válida guardada. Abrí Stock → Editar, subí la foto y guardá el artículo antes de enviarlo.',item_id:id,sent});
+   let photoIndex=0;
+   for(const photo of photos){
+    if(photoIndex>0)await wait(1200);
+    const hosted=/^\/api\/public\/inventory-image\/([0-9a-f-]{36})$/i.exec(portableImageUrl(photo));
+    if(hosted&&!origin.startsWith('https://'))return res.status(503).json({error:'PUBLIC_APP_URL HTTPS requerido para enviar fotos por KNJ',sent});
+    const mediaUrl=hosted?origin+signedMediaPath('inventory',hosted[1],7*86400):photo;
+    const mimetype=/\.png(?:\?|$)/i.test(photo)?'image/png':/\.webp(?:\?|$)/i.test(photo)?'image/webp':'image/jpeg';
+    const caption=photoIndex===0?body:'📷 '+(photoIndex+1)+'/'+photos.length+' — '+item.name;
+    let external;
+    try{external=await sendKnjproMedia(req.user.company_id,number,{type:'image',media_url:mediaUrl,caption,mimetype,filename:'inventory-'+id+'-'+(photoIndex+1)+'.'+(mimetype==='image/png'?'png':mimetype==='image/webp'?'webp':'jpg')})}
+    catch(err){console.error('KNJ inventory photo dispatch failed',{item_id:id,photo_index:photoIndex+1,error:err.message});return res.status(err.status===503?503:502).json({error:'KNJ BOT CLOUD rechazó la foto '+(photoIndex+1),sent,partial_item_id:id,photos_sent:photoIndex,photos_total:photos.length})}
+    const marker='[CRM_MEDIA:image:'+(hosted?'/api/public/inventory-image/'+hosted[1]:photo)+':inventory-'+id+'-'+(photoIndex+1)+'.jpg]';
+    const saved=await insertKnjproOutboundMessage({conversationId:req.params.id,senderId:req.user.id,body:caption+'\n'+marker,externalId:external,origin:'human'});
+    sent.push({item_id:id,photo_index:photoIndex+1,message_id:saved?.id||null,delivery_status:'accepted_by_knjpro'});
+    photoIndex++;
+   }
+  }
+  await query('UPDATE conversations SET updated_at=now() WHERE id=$1 AND company_id=$2',[req.params.id,req.user.company_id]);
+  return res.status(201).json({sent,delivery_status:'accepted_by_knjpro',note:'KNJ aceptó los archivos, pero la entrega al destinatario no está confirmada.'});
+ }
  const args=[req.params.id,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
  const convo=await query("SELECT external_id FROM conversations WHERE id=$1 AND company_id=$2 AND channel='whatsapp'"+(req.user.role==='agent'?' AND assignee_id=$3':''),args);
  if(!convo.rowCount)return res.status(404).json({error:'WhatsApp conversation unavailable'});

@@ -1,5 +1,6 @@
 import {query} from './db.js';
-import {selectedWhatsappProvider,sendKnjproText} from './knjpro-messaging.js';
+import {selectedWhatsappProvider,sendKnjproText,knjproCompanyConfig} from './knjpro-messaging.js';
+import {createKnjproClient,knjproInstanceState,normalizeKnjproPhone} from './knjpro.js';
 
 const supportedLanguages=new Set(['es','pt','en']);
 export function appointmentLanguage(value,fallback='es'){
@@ -89,22 +90,53 @@ export async function dispatchInternalAppointmentReminders({limit=20}={}){
  if(process.env.CRM_APPOINTMENT_REMINDERS_ENABLED!=='true')return {disabled:true};
  const url=(process.env.EVOLUTION_API_URL||'').replace(/\/$/,'');
  const key=process.env.EVOLUTION_API_KEY;
- if(!url||!key)return {disabled:true,reason:'evolution_not_configured'};
  const rows=await query("SELECT r.id,r.company_id,r.offset_minutes,a.title,a.start_at FROM public.crm_internal_appointment_reminders r JOIN appointments a ON a.id=r.appointment_id AND a.company_id=r.company_id WHERE r.status='pending' AND r.due_at<=now() AND r.due_at>now()-interval '30 minutes' AND a.start_at>now() AND a.status='scheduled' ORDER BY r.due_at LIMIT $1",[Math.min(50,Math.max(1,limit))]);
  let sent=0,failed=0;
- for(const item of rows.rows){
+ const knjproNumberCache=new Map();
+ // KNJ: the commercial number comes from the panel config, the environment,
+ // or the instance status; the reminder is sent to that own number via KNJ.
+ async function knjproCommercialNumber(companyId){
+  if(knjproNumberCache.has(companyId))return knjproNumberCache.get(companyId);
+  let number=null;
+  const cfg=await knjproCompanyConfig(companyId).catch(()=>null);
+  number=normalizeKnjproPhone(cfg?.commercial_phone);
+  if(!number&&cfg?.token&&cfg?.instance_id){
+   try{
+    const remote=await createKnjproClient({token:cfg.token}).instance(cfg.instance_id);
+    number=knjproInstanceState(remote).phone;
+   }catch{/* fall through to the explicit error below */}
+  }
+  knjproNumberCache.set(companyId,number);
+  return number;
+ }
+ const providers=[];
+ for(const item of rows.rows)providers.push(await selectedWhatsappProvider(item.company_id).catch(()=>'evolution'));
+ if((!url||!key)&&!providers.includes('knjpro'))return {disabled:true,reason:'evolution_not_configured'};
+ for(const [index,item] of rows.rows.entries()){
+  const provider=providers[index];
+  // Preserve the old behavior: without Evolution configured, Evolution
+  // reminders stay pending instead of being marked failed.
+  if(provider!=='knjpro'&&(!url||!key))continue;
   const claim=await query("UPDATE public.crm_internal_appointment_reminders SET status='sending' WHERE id=$1 AND status='pending' RETURNING id",[item.id]);
   if(!claim.rowCount)continue;
   try{
-   const instance=await commercialInstance(item.company_id);
-   if(!instance)throw Error('no_connected_evolution_instance');
-   const number=await commercialNumber(instance,url,key);
-   if(!number)throw Error('commercial_whatsapp_number_unavailable');
    const message=appointmentReminderMessage({title:item.title,startAt:item.start_at,offset:item.offset_minutes,language:appointmentLanguage(process.env.CRM_APPOINTMENT_INTERNAL_LANGUAGE||'es'),timeZone:process.env.CRM_APPOINTMENT_TIMEZONE||'America/Montevideo',internal:true});
-   const response=await fetch(url+'/message/sendText/'+encodeURIComponent(instance),{method:'POST',headers:{apikey:key,'Content-Type':'application/json'},body:JSON.stringify({number,text:message}),signal:AbortSignal.timeout(12000)});
-   if(!response.ok)throw Error('evolution_http_'+response.status);
-   const data=await response.json().catch(()=>({}));
-   await query("UPDATE public.crm_internal_appointment_reminders SET status='sent',sent_at=now(),external_id=$2,error_code=NULL WHERE id=$1",[item.id,data.key?.id||null]);sent++;
+   let external=null;
+   if(provider==='knjpro'){
+    const number=await knjproCommercialNumber(item.company_id);
+    if(!number)throw Error('knjpro_commercial_number_missing');
+    external=await sendKnjproText(item.company_id,number,message);
+   }else{
+    const instance=await commercialInstance(item.company_id);
+    if(!instance)throw Error('no_connected_evolution_instance');
+    const number=await commercialNumber(instance,url,key);
+    if(!number)throw Error('commercial_whatsapp_number_unavailable');
+    const response=await fetch(url+'/message/sendText/'+encodeURIComponent(instance),{method:'POST',headers:{apikey:key,'Content-Type':'application/json'},body:JSON.stringify({number,text:message}),signal:AbortSignal.timeout(12000)});
+    if(!response.ok)throw Error('evolution_http_'+response.status);
+    const data=await response.json().catch(()=>({}));
+    external=data.key?.id||null;
+   }
+   await query("UPDATE public.crm_internal_appointment_reminders SET status='sent',sent_at=now(),external_id=$2,error_code=NULL WHERE id=$1",[item.id,external]);sent++;
   }catch(e){console.error('Commercial appointment reminder delivery failed',{reminder_id:item.id,company_id:item.company_id,reason:String(e.message).slice(0,120)});await query("UPDATE public.crm_internal_appointment_reminders SET status='failed',error_code=$2 WHERE id=$1",[item.id,String(e.message).slice(0,120)]);failed++}
  }
  await query("UPDATE public.crm_internal_appointment_reminders r SET status='skipped',error_code='expired_or_cancelled' FROM appointments a WHERE a.id=r.appointment_id AND a.company_id=r.company_id AND r.status='pending' AND (r.due_at<=now()-interval '30 minutes' OR a.start_at<=now() OR a.status<>'scheduled')");

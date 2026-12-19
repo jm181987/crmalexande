@@ -63,6 +63,8 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch } = {})
     getMessage: (instanceId, messageId) => request('/instances/' + id(instanceId) + '/messages/' + messageIdSegment(messageId)),
     listConversations: (instanceId, options) => list('/instances/' + id(instanceId) + '/conversations', options),
     listConversationMessages: (instanceId, phone, options) => list('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/messages', options),
+    getConversationAi: (instanceId, phone) => request('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/ai'),
+    setConversationAi: (instanceId, phone, ai) => request('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/ai', {method: 'PATCH', body: validateConversationAi(ai)}),
     getWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook'),
     setWebhook: (instanceId, webhook) => request('/instances/' + id(instanceId) + '/webhook', {method: 'PUT', body: validateWebhookConfig(webhook)}),
     deleteWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook', {method: 'DELETE'}),
@@ -126,6 +128,10 @@ export function validateConfig(body){
     if(body.webhook_url===null||body.webhook_url==='')out.webhook_url=null;
     else{let u;try{u=new URL(body.webhook_url)}catch{throw new TypeError('Invalid webhook URL')}if(u.protocol!=='https:'||u.username||u.password)throw new TypeError('Webhook URL must be HTTPS without credentials');out.webhook_url=u.toString()}
   }
+  if(body.commercial_phone!==undefined){
+    if(body.commercial_phone===null||body.commercial_phone==='')out.commercial_phone=null;
+    else{const phone=normalizeKnjproPhone(body.commercial_phone);if(!phone)throw new TypeError('Invalid commercial phone');out.commercial_phone=phone}
+  }
   if(body.webhook_secret!==undefined&&body.webhook_secret!==''){
     if(typeof body.webhook_secret!=='string'||body.webhook_secret.length<16||body.webhook_secret.length>256)throw new TypeError('Invalid webhook secret');
     out.webhook_secret=body.webhook_secret;
@@ -147,7 +153,7 @@ const phoneSegment = value => {
 export function validateMessage(message) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) throw new TypeError('Invalid message');
   const type = message.type ?? 'text';
-  if (!['text', 'image', 'document', 'audio'].includes(type)) throw new TypeError('Invalid message type');
+  if (!['text', 'image', 'document', 'audio', 'video'].includes(type)) throw new TypeError('Invalid message type');
   const out = {to: phoneSegment(message.to), type};
   if (type === 'text') {
     if (typeof message.text !== 'string' || !message.text.trim() || message.text.length > 4096) throw new TypeError('Invalid message text');
@@ -174,8 +180,8 @@ export function validateWebhookConfig(webhook) {
   try { url = new URL(webhook.url); } catch { throw new TypeError('Invalid webhook URL'); }
   if (url.protocol !== 'https:' || url.username || url.password) throw new TypeError('Webhook URL must be HTTPS without credentials');
   if (typeof webhook.secret !== 'string' || webhook.secret.length < 16 || webhook.secret.length > 256) throw new TypeError('Invalid webhook secret');
-  const events = webhook.events ?? ['message.received', 'message.status'];
-  if (!Array.isArray(events) || !events.length || events.some(e => !['message.received', 'message.status'].includes(e))) throw new TypeError('Invalid webhook events');
+  const events = webhook.events ?? ['message.received', 'message.sent', 'message.status'];
+  if (!Array.isArray(events) || !events.length || events.some(e => !['message.received', 'message.sent', 'message.status'].includes(e))) throw new TypeError('Invalid webhook events');
   if (webhook.enabled !== undefined && typeof webhook.enabled !== 'boolean') throw new TypeError('Invalid webhook enabled');
   return {url: url.toString(), secret: webhook.secret, events: [...new Set(events)], enabled: webhook.enabled !== false};
 }
@@ -191,39 +197,225 @@ export function verifyKnjproSignature(webhookSecret, rawBody, signatureHeader) {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-// Normalize the documented payload. Returns null for anything unrecognized so
-// the handler can acknowledge without inventing a contact/message.
+// --- Contact identity (name + phone) ---------------------------------------
+// KNJ payloads in the wild have used several field spellings; accept them all
+// on the KNJ path only. A WhatsApp LID is never treated as a phone number.
+export function normalizeKnjproPhone(value) {
+  if (value === null || value === undefined) return null;
+  let raw = String(value).trim();
+  if (!raw || /@lid(?:$|\b)/i.test(raw)) return null;
+  raw = raw.replace(/@(?:s\.whatsapp\.net|c\.us)$/i, '');
+  if (raw.includes('@')) return null;
+  let digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  return /^\d{8,15}$/.test(digits) ? digits : null;
+}
+// Equivalent spellings of the same subscriber for dedupe lookups: formatting
+// and the Brazilian/Argentine mobile "9" that WhatsApp sometimes omits.
+export function knjproPhoneVariants(phone) {
+  const normalized = normalizeKnjproPhone(phone);
+  if (!normalized) return [];
+  const out = new Set([normalized]);
+  const br = /^55(\d{2})9(\d{8})$/.exec(normalized);
+  if (br) out.add('55' + br[1] + br[2]);
+  const brOld = /^55(\d{2})(\d{8})$/.exec(normalized);
+  if (brOld) out.add('55' + brOld[1] + '9' + brOld[2]);
+  const ar = /^549(\d{10})$/.exec(normalized);
+  if (ar) out.add('54' + ar[1]);
+  const arOld = /^54(\d{10})$/.exec(normalized);
+  if (arOld) out.add('549' + arOld[1]);
+  return [...out];
+}
+export function cleanKnjproName(value, phone) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const name = String(value).replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!name || /^(whatsapp|unknown|desconocido|sem nome|sin nombre)$/i.test(name)) return null;
+  if (/@(?:lid|s\.whatsapp\.net|c\.us)$/i.test(name)) return null;
+  const digits = name.replace(/\D/g, '');
+  // A name that is just a phone number carries no identity information.
+  if (/^\+?[\d\s().-]+$/.test(name) && digits.length >= 8) return null;
+  if (phone && digits === phone) return null;
+  return name;
+}
+// Update a stored name from pushName only when the stored value is a
+// placeholder (empty / the phone itself) or the previous pushName we saved.
+// A different real name is treated as manually edited and never overwritten.
+export function shouldUpdateKnjproContactName(currentName, phone, pushName, previousPushName) {
+  const next = cleanKnjproName(pushName, phone);
+  if (!next) return false;
+  const current = typeof currentName === 'string' ? currentName.trim() : '';
+  if (current === next) return false;
+  if (!current || !cleanKnjproName(current, phone)) return true;
+  return !!previousPushName && current === previousPushName;
+}
+export function validateConversationAi(ai) {
+  if (!ai || typeof ai !== 'object' || Array.isArray(ai)) throw new TypeError('Invalid AI state');
+  if (typeof ai.ai_enabled !== 'boolean') throw new TypeError('Invalid ai_enabled');
+  const out = {ai_enabled: ai.ai_enabled};
+  if (ai.paused_until !== undefined && ai.paused_until !== null) {
+    const when = new Date(ai.paused_until);
+    if (!Number.isFinite(when.getTime())) throw new TypeError('Invalid paused_until');
+    out.paused_until = when.toISOString();
+  } else if (!ai.ai_enabled) out.paused_until = null;
+  return out;
+}
+export function knjproInstanceState(data) {
+  const raw = data?.data && typeof data.data === 'object' ? data.data : (data || {});
+  const status = String(raw.runtime_status || raw.status || raw.state || raw.connection_status || 'unknown').toLowerCase();
+  const phone = normalizeKnjproPhone(raw.phone || raw.number || raw.whatsapp_number || raw.owner_jid || raw.ownerJid || raw.jid);
+  const qrAvailable = raw.qr_available === true || raw.qrAvailable === true || raw.has_qr === true ||
+    ['qr', 'awaiting_qr', 'waiting_qr', 'scan_qr', 'disconnected', 'stopped', 'offline'].includes(status);
+  return {...raw, status, phone, qr_available: qrAvailable,
+    connected: ['connected', 'open', 'online', 'ready'].includes(status)};
+}
+
+const firstString = (...values) => {
+  for (const v of values) if (typeof v === 'string' && v.trim()) return v;
+  for (const v of values) if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return null;
+};
+function parseKnjproTimestamp(...values) {
+  for (const v of values) {
+    if (v === null || v === undefined || v === '') continue;
+    let ms = null;
+    if (typeof v === 'number' || /^\d{10,13}$/.test(String(v).trim())) {
+      const n = Number(v);
+      ms = n < 1e12 ? n * 1000 : n;
+    } else {
+      const parsed = Date.parse(String(v));
+      if (Number.isFinite(parsed)) ms = parsed;
+    }
+    if (ms && ms > Date.UTC(2020, 0, 1) && ms < Date.now() + 86400000) return new Date(ms).toISOString();
+  }
+  return null;
+}
+const MEDIA_TYPES = ['image', 'video', 'audio', 'document'];
+function normalizeKnjproMessageBody(m, payload) {
+  const mediaObj = [m.media, m.attachment, m.file, payload?.media, payload?.attachment]
+    .find(v => v && typeof v === 'object' && !Array.isArray(v)) || {};
+  const mediaUrl = firstString(m.media_url, m.mediaUrl, m.file_url, m.fileUrl, m.download_url,
+    mediaObj.url, mediaObj.media_url, mediaObj.mediaUrl, mediaObj.download_url,
+    typeof m.media === 'string' ? m.media : null);
+  const mime = String(firstString(m.mimetype, m.mime_type, m.mimeType, mediaObj.mimetype, mediaObj.mime_type) || '').toLowerCase();
+  let type = String(firstString(m.type, m.message_type, m.media_type, mediaObj.type) || 'text').toLowerCase();
+  if (type === 'sticker') type = 'image';
+  if (type === 'voice' || type === 'ptt') type = 'audio';
+  if (![...MEDIA_TYPES, 'text'].includes(type)) {
+    type = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video'
+      : mime.startsWith('audio/') ? 'audio' : mime ? 'document' : 'text';
+  }
+  if (type === 'text' && mediaUrl && mime) {
+    type = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video'
+      : mime.startsWith('audio/') ? 'audio' : 'document';
+  }
+  let body = firstString(m.caption, m.body, m.text, m.content,
+    typeof m.message === 'string' ? m.message : null, m.message?.text, payload?.body, payload?.text);
+  body = body ? body.trim() : '';
+  const validMediaUrl = mediaUrl && mediaUrl.length <= 2000 && /^https:\/\/[^\s<>\[\]]+$/.test(mediaUrl)
+    ? mediaUrl : null;
+  if (MEDIA_TYPES.includes(type) && validMediaUrl) {
+    const filename = String(firstString(m.filename, m.file_name, m.fileName, mediaObj.filename, mediaObj.name) || 'Archivo multimedia')
+      .replace(/[\[\]\r\n]/g, '').slice(0, 160);
+    body = (body ? body + '\n' : '') + '[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']';
+  } else if (!body) {
+    if (type !== 'text' || MEDIA_TYPES.includes(type)) body = '[WhatsApp ' + type + ']';
+    else if (m.location && typeof m.location === 'object') {
+      const {latitude, longitude} = m.location;
+      body = Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude))
+        ? '[Ubicación] https://www.google.com/maps?q=' + Number(latitude) + ',' + Number(longitude)
+        : '[WhatsApp location]';
+    } else body = '[WhatsApp ' + type + ']';
+  }
+  return {type, body: body.slice(0, 10000), media_url: validMediaUrl};
+}
+function knjproOrigin(m, payload, event, direction) {
+  const raw = String(firstString(m.origin, m.source, m.sender_type, payload?.origin, payload?.source) || '').toLowerCase();
+  if (['ai', 'bot', 'assistant', 'ia'].includes(raw)) return 'ai';
+  if (['human', 'agent', 'crm', 'operator', 'manual'].includes(raw)) return 'human';
+  if (['campaign', 'broadcast'].includes(raw)) return 'campaign';
+  if (['reminder', 'appointment'].includes(raw)) return 'reminder';
+  if (['followup', 'follow_up', 'follow-up'].includes(raw)) return 'followup';
+  if (m.is_ai === true || m.from_bot === true || m.bot === true) return 'ai';
+  // message.sent is, by contract, only emitted for bot-generated sends
+  // (AI replies and AI follow-ups); API sends are already stored by the CRM.
+  if (event === 'message.sent' && direction === 'outbound') return 'ai';
+  return null;
+}
+
+// Normalize a webhook payload. Returns null for anything unrecognized so the
+// handler can acknowledge without inventing a contact/message. Accepts
+// message.received (inbound, or outbound echoes), message.sent (bot
+// outbound, visible in the CRM as IA KNJ) and message.status.
 export function normalizeKnjproWebhook(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  const event = String(payload.event || '');
-  if (!['message.received', 'message.status'].includes(event)) return null;
-  const instanceId = String(payload.instance_id ?? '');
+  const event = String(payload.event || payload.type || '');
+  if (!['message.received', 'message.sent', 'message.status'].includes(event)) return null;
+  const instanceId = String(payload.instance_id ?? payload.instanceId ?? '');
   if (!NUM.test(instanceId)) return null;
-  const m = payload.message;
-  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
-  if (m.id === undefined || m.id === null || String(m.id).length > 128) return null;
-  const contact = m.contact && typeof m.contact === 'object' ? m.contact : {phone: m.contact};
-  const phone = String(contact.phone ?? m.to ?? '').replace(/@s\.whatsapp\.net$/, '').replace(/^\+/, '').replace(/\D/g, '');
-  if (event === 'message.received' && !/^\d{8,15}$/.test(phone)) return null;
-  const direction = m.direction === 'outbound' || m.direction === 'outgoing' ? 'outbound' : 'inbound';
-  const type = ['text', 'image', 'document', 'audio'].includes(m.type) ? m.type : 'text';
-  let body = typeof m.body === 'string' ? m.body.trim() : '';
-  if (!body && typeof m.media_url === 'string' && /^https:\/\/[^\s<>\[\]]+$/.test(m.media_url) && type !== 'text') {
-    const filename = String(m.filename || 'Archivo multimedia').replace(/[\[\]\r\n]/g, '').slice(0, 160);
-    body = '[CRM_MEDIA:' + type + ':' + m.media_url + ':' + filename + ']';
-  }
-  if (!body) body = '[WhatsApp ' + type + ']';
+  const m = payload.message && typeof payload.message === 'object' && !Array.isArray(payload.message)
+    ? payload.message : payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+    ? payload.data : null;
+  if (!m) return null;
+  const messageId = m.id ?? m.message_id ?? m.messageId;
+  if (messageId === undefined || messageId === null || String(messageId).length > 128) return null;
+  const contact = m.contact && typeof m.contact === 'object' ? m.contact
+    : payload.contact && typeof payload.contact === 'object' ? payload.contact : {};
+  const fromMe = m.from_me ?? m.fromMe ?? payload.from_me ?? payload.fromMe;
+  const direction = event === 'message.sent' || m.direction === 'outbound' || m.direction === 'outgoing' ||
+      fromMe === true || fromMe === 'true' ? 'outbound' : 'inbound';
+  // Direction-aware phone: for outbound, `from` is our own number, never the
+  // contact; for inbound, `to` is our own number.
+  const phone = direction === 'outbound'
+    ? normalizeKnjproPhone(firstString(contact.phone, m.to, m.recipient, m.phone, m.remoteJid, m.remote_jid,
+        m.chat_id, m.contact_phone, payload.to, payload.phone,
+        typeof m.contact === 'string' ? m.contact : null))
+    : normalizeKnjproPhone(firstString(contact.phone, m.from, m.phone, m.remoteJid, m.remote_jid,
+        m.chat_id, m.contact_phone, m.sender_phone, m.sender?.phone, m.sender?.id,
+        payload.from, payload.phone, typeof m.contact === 'string' ? m.contact : null));
+  if (event !== 'message.status' && !phone) return null;
+  // pushName identifies the customer only on inbound; on outbound it would be
+  // the business/bot name, so only an explicit contact name is accepted.
+  const name = cleanKnjproName(firstString(contact.push_name, contact.pushName, contact.name,
+    direction === 'inbound' ? firstString(m.pushName, m.push_name, m.contact_name, m.sender_name, payload.pushName, payload.push_name) : null,
+    direction === 'outbound' ? firstString(m.contact_name) : null), phone);
+  const {type, body, media_url} = normalizeKnjproMessageBody(m, payload);
   return {
     event,
     instance_id: instanceId,
     company_id: payload.company_id === undefined || payload.company_id === null ? null : String(payload.company_id),
-    message_id: String(m.id),
-    phone: /^\d{8,15}$/.test(phone) ? phone : null,
-    name: String(contact.name || phone).slice(0, 200),
+    message_id: String(messageId),
+    phone,
+    name,
     direction,
     type,
-    body: body.slice(0, 10000),
-    status: typeof m.status === 'string' ? m.status.slice(0, 40) : null
+    body,
+    media_url,
+    origin: knjproOrigin(m, payload, event, direction),
+    status: typeof (m.status ?? payload.status) === 'string' ? String(m.status ?? payload.status).slice(0, 40) : null,
+    created_at: parseKnjproTimestamp(m.created_at, m.timestamp, m.ts, payload.created_at, payload.timestamp)
   };
 }
 
+// History sync shapes (GET .../conversations and .../conversations/{phone}/messages).
+export function normalizeKnjproHistoryConversation(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const contact = row.contact && typeof row.contact === 'object' ? row.contact : {};
+  const phone = normalizeKnjproPhone(firstString(contact.phone, row.phone, row.contact_phone,
+    row.remoteJid, row.remote_jid, row.chat_id, row.id && /^\d{8,15}$/.test(String(row.id).replace(/\D/g, '')) ? row.id : null,
+    typeof row.contact === 'string' ? row.contact : null));
+  if (!phone) return null;
+  return {phone, name: cleanKnjproName(firstString(contact.push_name, contact.pushName, contact.name,
+    row.pushName, row.push_name, row.name, row.contact_name), phone)};
+}
+export function normalizeKnjproHistoryMessage(row, instanceId, fallbackPhone, fallbackName) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const event = normalizeKnjproWebhook({
+    event: 'message.received', instance_id: instanceId,
+    message: {...row, contact: row.contact && typeof row.contact === 'object'
+      ? row.contact : {phone: fallbackPhone, name: fallbackName}}
+  });
+  if (!event) return null;
+  // History rows without an explicit direction/origin are inbound customer
+  // messages; bot rows must say so (direction/from_me/origin) per contract.
+  return event;
+}

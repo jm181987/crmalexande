@@ -1,4 +1,6 @@
 import {query} from './db.js';
+import {selectedWhatsappProvider,sendKnjproText,insertKnjproOutboundMessage} from './knjpro-messaging.js';
+import {normalizeKnjproPhone} from './knjpro.js';
 const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
 const uuid=x=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
 const config=()=>({url:String(process.env.EVOLUTION_API_URL||'').replace(/\/$/,''),key:process.env.EVOLUTION_API_KEY||''});
@@ -26,6 +28,25 @@ async function dispatch(company,id){
  const fail=async(status,error)=>{await query('UPDATE crm_inventory_waitlist_dispatches SET status=$3,error=$4 WHERE id=$1 AND company_id=$2',[id,company,status,error]);return {ok:false,error}};
  if(!row.rowCount)return fail('skipped','Contact no longer opted in');
  const x=row.rows[0];if(x.event_type!=='restock'||x.item_status!=='available'||Number(x.quantity)<=0)return fail('skipped','Item not available');
+ // KNJ provider: no Evolution instance needed; same opt-in and 24-hour
+ // window rules, sent through KNJ. Other providers keep the path below.
+ if((await selectedWhatsappProvider(company).catch(()=>'evolution'))==='knjpro'){
+  const number=normalizeKnjproPhone(x.phone);
+  if(!number)return fail('skipped','Invalid contact phone');
+  const window=await query(`SELECT v.id FROM conversations v JOIN messages m ON m.conversation_id=v.id
+   WHERE v.company_id=$1 AND v.contact_id=$2 AND v.channel='whatsapp'
+   AND m.direction='inbound' AND m.created_at>now()-interval '24 hours'
+   ORDER BY m.created_at DESC LIMIT 1`,[company,x.contact_id]);
+  if(!window.rowCount)return fail('skipped','No active 24-hour WhatsApp customer service window; approved template required');
+  const body='Hola '+safe(x.contact_name)+' 👋\n¡Ya tenemos disponible el artículo que estabas esperando!\n📦 '+safe(x.item_name)+'\n💰 '+x.price+' '+x.currency+'\n¿Querés que te lo reservemos?';
+  let external;
+  try{external=await sendKnjproText(company,number,body)}
+  catch(e){return fail(e?.status===503?'skipped':'failed',e?.status===503?'KNJ BOT CLOUD no está configurado':'KNJ HTTP error')}
+  await query("UPDATE crm_inventory_waitlist_dispatches SET status='accepted',evolution_message_id=$3,sent_at=now() WHERE id=$1 AND company_id=$2",[id,company,external]);
+  await query('UPDATE crm_inventory_interests SET notified_at=now() WHERE id=$1 AND company_id=$2',[claimed.rows[0].interest_id,company]);
+  await insertKnjproOutboundMessage({conversationId:window.rows[0].id,body,externalId:external,origin:'reminder'});
+  return {ok:true,status:'accepted_by_knjpro'};
+ }
  const pref=await settings(company);if(!pref.instance_id)return fail('skipped','No WhatsApp instance selected');
  const inst=await query("SELECT name FROM crm_evolution_instances WHERE company_id=$1 AND id=$2 AND status NOT IN ('deleted')",[company,pref.instance_id]);if(!inst.rowCount)return fail('skipped','WhatsApp instance unavailable');
  const number=String(x.phone||'').replace(/\D/g,'');if(!/^\d{8,15}$/.test(number))return fail('skipped','Invalid contact phone');

@@ -3,7 +3,7 @@ import React, {useEffect, useRef, useState} from 'react';
 const STRINGS = {
   es: {
     title: 'Proveedor adicional · KNJ BOT CLOUD',
-    intro: 'Proveedor opcional de WhatsApp. Con la configuración completa (habilitado + instancia + token) puede elegirse como proveedor principal para enviar desde Conversaciones, campañas y recordatorios; el webhook recibe mensajes y estados. Evolution y BuilderBot siguen disponibles.',
+    intro: 'Proveedor opcional de WhatsApp. Con la configuración completa (habilitado + instancia + token) puede elegirse como proveedor principal para enviar texto y multimedia desde Conversaciones, campañas, recordatorios y seguimientos; el webhook recibe mensajes, respuestas del bot y estados, y la IA puede pausarse por conversación o globalmente. Evolution y BuilderBot siguen disponibles.',
     status: 'Consultar estado', qr: 'Mostrar QR', settings: 'Consultar ajustes',
     unavailable: 'No disponible o sin configurar.', state: 'Estado', ai: 'IA habilitada',
     yes: 'Sí', no: 'No', qrHint: 'El QR es temporal. Consultalo nuevamente si caduca.',
@@ -36,6 +36,10 @@ const STRINGS = {
     discoverNone: 'KNJ no devolvió instancias para esa empresa/bot. Revisá empresa, bot y que la clave tenga instances:read.',
     discoverFound: 'Instancias encontradas en KNJ', currentInstance: 'actual',
     confirmInstance: id => '¿Guardar la instancia ' + id + ' como instancia KNJ de esta empresa?',
+    commercialPhone: 'Número comercial propio (recordatorios internos)', syncHistory: 'Sincronizar historial KNJ',
+    confirmSync: '¿Traer contactos, nombres, números y respuestas del bot desde KNJ al CRM?',
+    pauseAi: 'Pausar IA (todas las conversaciones)', resumeAi: 'Reactivar IA',
+    followup: 'Seguimientos automáticos IA', confirmAi: '¿Cambiar el estado global de la IA KNJ?',
     webhookRemote: 'Webhook en KNJ', webhookNone: 'sin webhook registrado'
   },
   pt: {
@@ -73,6 +77,10 @@ const STRINGS = {
     discoverNone: 'O KNJ não retornou instâncias para essa empresa/bot. Confira empresa, bot e se a chave tem instances:read.',
     discoverFound: 'Instâncias encontradas no KNJ', currentInstance: 'atual',
     confirmInstance: id => 'Salvar a instância ' + id + ' como instância KNJ desta empresa?',
+    commercialPhone: 'Número comercial próprio (lembretes internos)', syncHistory: 'Sincronizar histórico KNJ',
+    confirmSync: 'Trazer contatos, nomes, números e respostas do bot do KNJ para o CRM?',
+    pauseAi: 'Pausar IA (todas as conversas)', resumeAi: 'Reativar IA',
+    followup: 'Follow-ups automáticos IA', confirmAi: 'Alterar o estado global da IA KNJ?',
     webhookRemote: 'Webhook no KNJ', webhookNone: 'sem webhook registrado'
   },
   en: {
@@ -110,6 +118,10 @@ const STRINGS = {
     discoverNone: 'KNJ returned no instances for that company/bot. Check company, bot and that the key has instances:read.',
     discoverFound: 'Instances found in KNJ', currentInstance: 'current',
     confirmInstance: id => 'Save instance ' + id + ' as this company\'s KNJ instance?',
+    commercialPhone: 'Own commercial number (internal reminders)', syncHistory: 'Sync KNJ history',
+    confirmSync: 'Pull contacts, names, numbers and bot replies from KNJ into the CRM?',
+    pauseAi: 'Pause AI (all conversations)', resumeAi: 'Resume AI',
+    followup: 'Automatic AI follow-ups', confirmAi: 'Change the global KNJ AI state?',
     webhookRemote: 'Webhook in KNJ', webhookNone: 'no webhook registered'
   }
 };
@@ -118,7 +130,7 @@ export default function KnjproPanel({lang = 'es'}) {
   const t = STRINGS[lang] || STRINGS.es;
   const [config, setConfig] = useState(null);
   const [configState, setConfigState] = useState('loading'); // loading|ready|forbidden|error
-  const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false});
+  const [form, setForm] = useState({knj_company_id: '', bot_id: '', instance_id: '', api_token: '', enabled: false, commercial_phone: ''});
   const [webhookForm, setWebhookForm] = useState({url: '', secret: ''});
   const [webhookRemote, setWebhookRemote] = useState(undefined);
   const [instances, setInstances] = useState(null);
@@ -144,7 +156,7 @@ export default function KnjproPanel({lang = 'es'}) {
       if (!r.ok) { setConfigState(r.status === 403 ? 'forbidden' : 'error'); return null; }
       const c = await r.json();
       setConfig(c); setConfigState('ready');
-      setForm(f => ({...f, knj_company_id: c.knj_company_id || '', bot_id: c.bot_id || '', instance_id: c.instance_id || '', enabled: !!c.enabled}));
+      setForm(f => ({...f, knj_company_id: c.knj_company_id || '', bot_id: c.bot_id || '', instance_id: c.instance_id || '', enabled: !!c.enabled, commercial_phone: c.commercial_phone || ''}));
       setWebhookForm(f => ({...f, url: c.webhook_url || (window.location.origin + (c.webhook_endpoint || '/api/webhooks/knjpro'))}));
       return c;
     } catch { setConfigState('error'); return null; }
@@ -198,9 +210,9 @@ export default function KnjproPanel({lang = 'es'}) {
     if (!window.confirm(t.confirmWebhook)) return;
     setBusy(true);
     try {
-      await webhookCall('PUT', {url: webhookForm.url, secret: webhookForm.secret, events: ['message.received', 'message.status'], enabled: true, confirm: true});
+      const result = await webhookCall('PUT', {url: webhookForm.url, secret: webhookForm.secret, events: ['message.received', 'message.sent', 'message.status'], enabled: true, confirm: true});
       setWebhookForm(f => ({...f, secret: ''}));
-      setNotice(t.webhookSaved);
+      setNotice(t.webhookSaved + (result.message_sent_supported === false ? ' (message.sent aún no soportado por KNJ: las respuestas del bot llegan por sincronización de historial)' : ''));
       await refreshConfig();
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
@@ -219,6 +231,27 @@ export default function KnjproPanel({lang = 'es'}) {
     try {
       const result = await webhookCall('GET');
       setWebhookRemote(result.data || null);
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
+  }
+  const settingsData = settings?.settings && typeof settings.settings === 'object' ? settings.settings : settings;
+  async function patchSettings(patch) {
+    if (!window.confirm(t.confirmAi)) return;
+    setBusy(true);
+    try {
+      const r = await fetch('/api/knjpro/settings', {method: 'PATCH', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirm: true, settings: patch})});
+      if (!r.ok) throw Error(await responseError(r));
+      const result = await r.json();
+      setSettings(result.data || result);
+    } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
+  }
+  async function syncHistory() {
+    if (!window.confirm(t.confirmSync)) return;
+    setBusy(true);
+    try {
+      const r = await fetch('/api/knjpro/sync-history', {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({confirm: true})});
+      if (!r.ok) throw Error(await responseError(r));
+      const result = await r.json();
+      setNotice(t.syncHistory + ': ' + result.conversations + ' conversaciones, ' + result.stored + ' mensajes nuevos.');
     } catch (e) { setNotice(e.message || t.unavailable); } finally { setBusy(false); }
   }
   async function load(kind) {
@@ -245,12 +278,17 @@ export default function KnjproPanel({lang = 'es'}) {
     <h3>{t.title}</h3><p>{t.intro}</p>
     <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
       <button type="button" disabled={busy} onClick={() => load('status')}>{t.status}</button>
-      <button type="button" disabled={busy || !status?.qr_available} onClick={() => load('qr')}>{t.qr}</button>
+      <button type="button" disabled={busy || !cfg.enabled} onClick={() => load('qr')}>{t.qr}</button>
+      <button type="button" disabled={busy || !cfg.messaging} onClick={syncHistory}>{t.syncHistory}</button>
       <button type="button" disabled={busy} onClick={() => load('settings')}>{t.settings}</button>
     </div>
     {notice && <p role="status">{notice}</p>}
-    {status && <p>{t.state}: {status.status}</p>}
-    {settings && <p>{t.ai}: {settings.ai_enabled === true ? t.yes : t.no}</p>}
+    {status && <p>{t.state}: {status.status}{status.phone ? ' · +' + status.phone : ''}</p>}
+    {settingsData && <div style={{display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center'}}>
+      <span>{t.ai}: {settingsData.ai_enabled === true ? t.yes : t.no} · {t.followup}: {settingsData.conversation_settings?.followupEnabled === true ? t.yes : t.no}</span>
+      <button type="button" disabled={busy} onClick={() => patchSettings({ai_enabled: settingsData.ai_enabled !== true})}>{settingsData.ai_enabled === true ? t.pauseAi : t.resumeAi}</button>
+      <button type="button" disabled={busy} onClick={() => patchSettings({conversation_settings: {followupEnabled: settingsData.conversation_settings?.followupEnabled !== true}})}>{t.followup}: {settingsData.conversation_settings?.followupEnabled === true ? t.no : t.yes}</button>
+    </div>}
     {configState === 'loading' && <p role="status">{t.loading}</p>}
     {configState === 'forbidden' && <p role="alert">{t.forbidden}</p>}
     {configState === 'error' && <p role="alert">{t.loadError}</p>}
@@ -272,6 +310,7 @@ export default function KnjproPanel({lang = 'es'}) {
           </div>)}
         </div>}
       </div>
+      <label>{t.commercialPhone}<input value={form.commercial_phone} onChange={e => setForm({...form, commercial_phone: e.target.value})} inputMode="tel" placeholder="59894920949"/></label>
       <label>{t.token}<input type="password" autoComplete="new-password" value={form.api_token} onChange={e => setForm({...form, api_token: e.target.value})}/></label>
       <label><input type="checkbox" checked={form.enabled} onChange={e => setForm({...form, enabled: e.target.checked})}/> {t.enable}</label>
       <button type="button" disabled={busy} onClick={() => saveConfig()}>{t.save}</button>

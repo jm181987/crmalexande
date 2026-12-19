@@ -1,8 +1,8 @@
 import {query} from './db.js';
-import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances} from './knjpro.js';
+import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, filterKnjproInstances, knjproInstanceState} from './knjpro.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
-  encryptKnjproValue as encryptToken
+  encryptKnjproValue as encryptToken, syncKnjproHistory
 } from './knjpro-messaging.js';
 
 // Optional KNJ BOT CLOUD provider (admin + messaging). Disabled by default
@@ -56,7 +56,7 @@ export function registerKnjproAdmin(app, auth) {
       instance_id: cfg?.instance_id || null,
       messaging: knjproMessagingReady(cfg),
       webhook_configured: !!cfg?.webhook_secret, webhook_ready: knjproWebhookReady(cfg),
-      webhook_url: cfg?.webhook_url || null,
+      webhook_url: cfg?.webhook_url || null, commercial_phone: cfg?.commercial_phone || null,
       webhook_endpoint: '/api/webhooks/knjpro'
     });
   }, ownerGuard);
@@ -76,13 +76,26 @@ export function registerKnjproAdmin(app, auth) {
     if (v.enabled && !encrypted) throw new TypeError('Token required to enable KNJ');
     const webhookSecret = v.webhook_secret ? encryptToken(v.webhook_secret) : existing.rows[0]?.webhook_secret_encrypted || null;
     const webhookUrl = v.webhook_url !== undefined ? v.webhook_url : existing.rows[0]?.webhook_url || null;
-    await query(
-      `INSERT INTO public.crm_knjpro_settings(company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-       ON CONFLICT(company_id) DO UPDATE SET knj_company_id=EXCLUDED.knj_company_id,bot_id=EXCLUDED.bot_id,
-         instance_id=EXCLUDED.instance_id,api_token_encrypted=EXCLUDED.api_token_encrypted,enabled=EXCLUDED.enabled,
-         webhook_url=EXCLUDED.webhook_url,webhook_secret_encrypted=EXCLUDED.webhook_secret_encrypted,updated_at=now()`,
-      [req.user.company_id, v.knj_company_id, v.bot_id, v.instance_id, encrypted, v.enabled, webhookUrl, webhookSecret]);
+    const commercialPhone = v.commercial_phone !== undefined ? v.commercial_phone : null;
+    try {
+      await query(
+        `INSERT INTO public.crm_knjpro_settings(company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted,commercial_phone)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT(company_id) DO UPDATE SET knj_company_id=EXCLUDED.knj_company_id,bot_id=EXCLUDED.bot_id,
+           instance_id=EXCLUDED.instance_id,api_token_encrypted=EXCLUDED.api_token_encrypted,enabled=EXCLUDED.enabled,
+           webhook_url=EXCLUDED.webhook_url,webhook_secret_encrypted=EXCLUDED.webhook_secret_encrypted,
+           commercial_phone=COALESCE(EXCLUDED.commercial_phone,public.crm_knjpro_settings.commercial_phone),updated_at=now()`,
+        [req.user.company_id, v.knj_company_id, v.bot_id, v.instance_id, encrypted, v.enabled, webhookUrl, webhookSecret, commercialPhone]);
+    } catch (e) {
+      if (e?.code !== '42703') throw e; // scripts/knjpro-parity.sql not applied yet
+      await query(
+        `INSERT INTO public.crm_knjpro_settings(company_id,knj_company_id,bot_id,instance_id,api_token_encrypted,enabled,webhook_url,webhook_secret_encrypted)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT(company_id) DO UPDATE SET knj_company_id=EXCLUDED.knj_company_id,bot_id=EXCLUDED.bot_id,
+           instance_id=EXCLUDED.instance_id,api_token_encrypted=EXCLUDED.api_token_encrypted,enabled=EXCLUDED.enabled,
+           webhook_url=EXCLUDED.webhook_url,webhook_secret_encrypted=EXCLUDED.webhook_secret_encrypted,updated_at=now()`,
+        [req.user.company_id, v.knj_company_id, v.bot_id, v.instance_id, encrypted, v.enabled, webhookUrl, webhookSecret]);
+    }
     res.json({saved: true, server_enabled: knjproServerEnabled(), enabled: v.enabled, configured: !!encrypted, webhook_configured: !!webhookSecret});
   }, ownerGuard);
   // Discover the real instance ID with the saved token: the KNJ UI does not
@@ -105,7 +118,7 @@ export function registerKnjproAdmin(app, auth) {
     res.json({data: instances, current_instance_id: cfg.instance_id || null,
       matches_current: instances.some(i => i.id === String(cfg.instance_id || ''))});
   });
-  route('get', '/status', async (req, res) => { const c = await configured(req, res); if (c) res.json(await c.client.instance(c.instance_id)); });
+  route('get', '/status', async (req, res) => { const c = await configured(req, res); if (c) { const remote = await c.client.instance(c.instance_id); res.json({data: knjproInstanceState(remote)}); } });
   route('get', '/qr', async (req, res) => { const c = await configured(req, res); if (c) res.type('png').send(Buffer.from(await c.client.qr(c.instance_id, 'png'))); });
   route('get', '/settings', async (req, res) => {
     const c = await configured(req, res); if (!c) return;
@@ -138,14 +151,24 @@ export function registerKnjproAdmin(app, auth) {
     if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
     const webhook = validateWebhookConfig(req.body);
     const c = await configured(req, res); if (!c) return;
-    const remote = await c.client.setWebhook(c.instance_id, webhook);
+    let remote, eventsRegistered = webhook.events;
+    try {
+      remote = await c.client.setWebhook(c.instance_id, webhook);
+    } catch (e) {
+      // Older KNJ deployments reject the message.sent event; register what
+      // they support and say so, instead of leaving no webhook at all. Bot
+      // replies then arrive via history sync until KNJ is updated.
+      if (![400, 422].includes(e?.status) || !webhook.events.includes('message.sent')) throw e;
+      eventsRegistered = webhook.events.filter(ev => ev !== 'message.sent');
+      remote = await c.client.setWebhook(c.instance_id, {...webhook, events: eventsRegistered});
+    }
     await query(
       'UPDATE public.crm_knjpro_settings SET webhook_url=$2,webhook_secret_encrypted=$3,updated_at=now() WHERE company_id=$1',
       [req.user.company_id, webhook.url, encryptToken(webhook.secret)]).catch(e => {
         if (e?.code === '42703' || e?.code === '42P01') throw Object.assign(new Error('Run scripts/knjpro-messaging.sql first'), {status: 503});
         throw e;
       });
-    res.json({saved: true, data: remote?.data ?? null, webhook_configured: true, webhook_url: webhook.url});
+    res.json({saved: true, data: remote?.data ?? null, webhook_configured: true, webhook_url: webhook.url, events_registered: eventsRegistered, message_sent_supported: eventsRegistered.includes('message.sent')});
   });
   route('delete', '/webhook', async (req, res) => {
     if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
@@ -155,6 +178,13 @@ export function registerKnjproAdmin(app, auth) {
       'UPDATE public.crm_knjpro_settings SET webhook_url=NULL,webhook_secret_encrypted=NULL,updated_at=now() WHERE company_id=$1',
       [req.user.company_id]).catch(e => { if (e?.code !== '42703' && e?.code !== '42P01') throw e; });
     res.json({deleted: true, webhook_configured: false});
+  });
+  // Pull KNJ history (contacts, names, numbers, bot replies) into the CRM.
+  route('post', '/sync-history', async (req, res) => {
+    if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
+    const c = await configured(req, res); if (!c) return;
+    const result = await syncKnjproHistory(req.user.company_id, {client: c.client, cfg: c});
+    res.json({ok: true, ...result});
   });
   route('get', '/conversations', async (req, res) => {
     const c = await configured(req, res); if (!c) return;
