@@ -146,8 +146,21 @@ El CRM está alineado a este contrato exacto:
      quita la reacción; no pausa la IA);
    - `type:"location"` con `{location:{latitude,longitude,name?,address?}}`;
    - `type:"contact"` con `{contact:{name,phone}}`;
-   - `type:"sticker"` y `type:"ptt"` (nota de voz) con `media_url` HTTPS
-     como el resto de multimedia.
+   - `type:"sticker"` con `media_url` HTTPS WebP; nota de voz como
+     `type:"audio"` + `ptt:true` (contrato real KNJ PR #52, no
+     `type:"ptt"`; el audio debe ser OGG/Opus). `caption` solo en
+     imagen/video/documento y `filename` solo en documento.
+   - Acciones `POST .../instances/{id}/messages/{message_id}/actions`:
+     `edit` (texto propio ≤15 min), `delete` (propio ≤48 h), `forward`
+     (`to` conversación existente, `pause_ai:true` toma el destino),
+     `read`, `typing`. Códigos KNJ (`edit_expired`, `revoke_expired`,
+     `forward_unavailable`, `invalid_destination`, `quote_unavailable`…)
+     se muestran con mensaje claro.
+   - Webhook: se suscriben los **seis** eventos (`message.received/sent/
+     status/reaction/edited/deleted`); si un KNJ viejo rechaza los nuevos,
+     la suscripción degrada sin romper el registro. `message.reaction`
+     crea la fila marcador del chip; `message.edited/deleted` reescriben
+     el mensaje destino en el hilo.
    Ubicación/contacto/sticker/ptt/cita pausan la IA como todo envío humano
    (`pause_ai:true`). Si KNJ responde 400/404/422/501 a una de estas
    funciones (aún no desplegada), el CRM devuelve 501 con error claro y no

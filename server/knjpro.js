@@ -81,6 +81,13 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     if (!response.ok) {
       const error = new Error('KNJ request failed: HTTP ' + response.status);
       error.status = response.status;
+      // Stable KNJ error code (edit_expired, quote_unavailable, ...) so the
+      // CRM can show a clear message instead of a bare HTTP status.
+      try {
+        const payload = await response.clone().json();
+        const code = payload?.error?.code || payload?.code;
+        if (typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code)) error.knjCode = code;
+      } catch {}
       if (response.status === 429) {
         error.code = 'knjpro_rate_limited';
         error.retryAfter = parseKnjproRetryAfter(response.headers.get('retry-after'));
@@ -133,6 +140,9 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     createBot: body => request('/bots', {method: 'POST', body}),
     updateSettings: (botId, body) => request('/bots/' + id(botId) + '/settings', {method: 'PATCH', body}),
     sendMessage: (instanceId, message) => request('/instances/' + id(instanceId) + '/messages', {method: 'POST', body: validateMessage(message)}),
+    messageAction: (instanceId, messageId, action) => request(
+      '/instances/' + id(instanceId) + '/messages/' + messageIdSegment(messageId) + '/actions',
+      {method: 'POST', body: validateMessageAction(action)}),
     getMessage: (instanceId, messageId) => request('/instances/' + id(instanceId) + '/messages/' + messageIdSegment(messageId)),
     listConversations: (instanceId, options) => list('/instances/' + id(instanceId) + '/conversations', options),
     listConversationMessages: (instanceId, phone, options) => list('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/messages', options),
@@ -276,7 +286,14 @@ export function validateMessage(message) {
   const type = message.type ?? 'text';
   if (!['text', 'image', 'document', 'audio', 'video', 'sticker', 'ptt',
         'location', 'contact', 'reaction'].includes(type)) throw new TypeError('Invalid message type');
-  const out = {to: phoneSegment(message.to), type};
+  // KNJ contract (knj-bot-cloud PR #52): a voice note is type:'audio' with
+  // ptt:true, never type:'ptt'. Accept the CRM-internal 'ptt' kind here and
+  // always emit the real KNJ shape.
+  const out = {to: phoneSegment(message.to), type: type === 'ptt' ? 'audio' : type};
+  if (type === 'ptt' || message.ptt === true || message.voice === true) {
+    if (out.type !== 'audio') throw new TypeError('Invalid ptt');
+    out.ptt = true;
+  }
   if (message.quoted_message_id !== undefined && message.quoted_message_id !== null && message.quoted_message_id !== '') {
     if (typeof message.quoted_message_id !== 'string' || !KNJ_MESSAGE_ID.test(message.quoted_message_id)) throw new TypeError('Invalid quoted_message_id');
     out.quoted_message_id = message.quoted_message_id;
@@ -323,19 +340,48 @@ export function validateMessage(message) {
   for (const [field, max] of [['caption', 1024], ['filename', 200], ['mimetype', 100]]) {
     if (message[field] !== undefined && message[field] !== null && message[field] !== '') {
       if (typeof message[field] !== 'string' || message[field].length > max) throw new TypeError('Invalid ' + field);
+      // KNJ: caption only on image/video/document, filename only on
+      // document. Strip instead of letting KNJ reject the whole send.
+      if (field === 'caption' && !['image', 'video', 'document'].includes(out.type)) continue;
+      if (field === 'filename' && out.type !== 'document') continue;
       out[field] = message[field];
     }
   }
   return out;
 }
+export function validateMessageAction(action) {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) throw new TypeError('Invalid action');
+  const kind = action.action;
+  if (!['edit', 'delete', 'forward', 'read', 'typing'].includes(kind)) throw new TypeError('Invalid action');
+  const out = {action: kind};
+  if (kind === 'edit') {
+    if (typeof action.text !== 'string' || !action.text.trim() || action.text.length > 4096) throw new TypeError('Invalid edit text');
+    out.text = action.text.trim();
+  }
+  if (kind === 'forward') {
+    out.to = phoneSegment(action.to);
+    if (action.pause_ai !== undefined) {
+      if (typeof action.pause_ai !== 'boolean') throw new TypeError('Invalid pause_ai');
+      if (action.pause_ai) out.pause_ai = true;
+    }
+  }
+  if (kind === 'typing') {
+    const state = action.state ?? 'composing';
+    if (!['composing', 'recording', 'paused'].includes(state)) throw new TypeError('Invalid typing state');
+    out.state = state;
+  }
+  return out;
+}
+export const KNJ_WEBHOOK_EVENTS = ['message.received', 'message.sent', 'message.status',
+  'message.reaction', 'message.edited', 'message.deleted'];
 export function validateWebhookConfig(webhook) {
   if (!webhook || typeof webhook !== 'object' || Array.isArray(webhook)) throw new TypeError('Invalid webhook config');
   let url;
   try { url = new URL(webhook.url); } catch { throw new TypeError('Invalid webhook URL'); }
   if (url.protocol !== 'https:' || url.username || url.password) throw new TypeError('Webhook URL must be HTTPS without credentials');
   if (typeof webhook.secret !== 'string' || webhook.secret.length < 16 || webhook.secret.length > 256) throw new TypeError('Invalid webhook secret');
-  const events = webhook.events ?? ['message.received', 'message.sent', 'message.status'];
-  if (!Array.isArray(events) || !events.length || events.some(e => !['message.received', 'message.sent', 'message.status'].includes(e))) throw new TypeError('Invalid webhook events');
+  const events = webhook.events ?? KNJ_WEBHOOK_EVENTS;
+  if (!Array.isArray(events) || !events.length || events.some(e => !KNJ_WEBHOOK_EVENTS.includes(e))) throw new TypeError('Invalid webhook events');
   if (webhook.enabled !== undefined && typeof webhook.enabled !== 'boolean') throw new TypeError('Invalid webhook enabled');
   return {url: url.toString(), secret: webhook.secret, events: [...new Set(events)], enabled: webhook.enabled !== false};
 }
@@ -457,7 +503,7 @@ function quotedMarker(m, payload) {
     .find(v => v && typeof v === 'object' && !Array.isArray(v));
   const quotedId = firstString(m.quoted_message_id, m.quotedMessageId, q?.id, q?.message_id, q?.stanza_id);
   if (!q && !quotedId) return '';
-  const preview = cleanMarkerText(firstString(q?.body, q?.text, q?.caption, q?.content,
+  const preview = cleanMarkerText(firstString(m.quoted_preview, q?.body, q?.text, q?.caption, q?.content,
     typeof q?.message === 'string' ? q.message : null) ||
     (q?.type ? '[' + cleanMarkerText(q.type, 30) + ']' : 'Mensaje citado'));
   const author = cleanMarkerText(firstString(q?.sender_name, q?.author, q?.push_name, q?.name) || '', 80);
@@ -500,7 +546,9 @@ function reactionMarker(m, payload, type) {
   if (type !== 'reaction' && !r && emoji === null) return '';
   if (!target) return '';
   // Empty emoji = reaction removed; keep the marker so the UI can clear it.
-  return knjMarker('REACTION', [cleanMarkerText(emoji || '', 32), target]);
+  // Third part = actor, so own/client reactions aggregate independently.
+  const actor = r?.from_me === true || m.from_me === true || m.fromMe === true ? 'own' : 'contact';
+  return knjMarker('REACTION', [cleanMarkerText(emoji || '', 32), target, actor]);
 }
 function normalizeKnjproMessageBody(m, payload) {
   const mediaObj = [m.media, m.attachment, m.file, payload?.media, payload?.attachment]
@@ -511,6 +559,7 @@ function normalizeKnjproMessageBody(m, payload) {
   const mime = String(firstString(m.mimetype, m.mime_type, m.mimeType, mediaObj.mimetype, mediaObj.mime_type) || '').toLowerCase();
   let type = String(firstString(m.type, m.message_type, m.media_type, mediaObj.type, mediaObj.kind) || 'text').toLowerCase();
   if (type === 'voice') type = 'ptt';
+  if (type === 'audio' && (m.ptt === true || m.voice === true || mediaObj.ptt === true)) type = 'ptt';
   if (![...MEDIA_TYPES, 'text', 'location', 'contact', 'contacts', 'reaction'].includes(type)) {
     type = mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video'
       : mime.startsWith('audio/') ? 'audio' : mime ? 'document' : 'text';
@@ -541,9 +590,13 @@ function normalizeKnjproMessageBody(m, payload) {
       .replace(/[\[\]\r\n]/g, '').slice(0, 160);
     parts.push('[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']');
   }
+  if (m.deleted === true || payload?.deleted === true) {
+    return {type, body: '[Mensaje eliminado]', media_url: null};
+  }
   if (!parts.length) {
     parts.push('[WhatsApp ' + type + ']');
   }
+  if (m.edited === true || payload?.edited === true) parts.push('[CRM_EDITED]');
   return {type, body: parts.join('\n').slice(0, 10000), media_url: validMediaUrl};
 }
 function knjproOrigin(m, payload, event, direction) {
@@ -574,7 +627,7 @@ export function normalizeKnjproLid(...values) {
 export function normalizeKnjproWebhook(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const event = String(payload.event || payload.type || '');
-  if (!['message.received', 'message.sent', 'message.status'].includes(event)) return null;
+  if (!KNJ_WEBHOOK_EVENTS.includes(event)) return null;
   const instanceId = String(payload.instance_id ?? payload.instanceId ?? '');
   if (!NUM.test(instanceId)) return null;
   const m = payload.message && typeof payload.message === 'object' && !Array.isArray(payload.message)

@@ -106,7 +106,7 @@ test('webhook config get/set/delete', async () => {
  const deleted = await client.deleteWebhook('123');
  assert.equal(deleted.data, null);
  assert.equal(calls[1][0], 'PUT');
- assert.deepEqual(calls[1][2].events, ['message.received', 'message.sent', 'message.status']);
+ assert.deepEqual(calls[1][2].events, ['message.received', 'message.sent', 'message.status', 'message.reaction', 'message.edited', 'message.deleted']);
  assert.equal(calls[2][0], 'DELETE');
  assert.throws(() => validateWebhookConfig({url: 'http://crm.example.com/hook', secret: 's'.repeat(32)}));
  assert.throws(() => validateWebhookConfig({url: 'https://crm.example.com/hook', secret: 'short'}));

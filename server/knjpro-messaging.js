@@ -142,7 +142,7 @@ const codedSendError = e => {
   if (e?.status === 429) return Object.assign(new Error('knjpro_rate_limited'),
     {status: 429, code: 'knjpro_rate_limited', retryAfter: e.retryAfter ?? null});
   if (e?.status) return Object.assign(new Error('knjpro_http_' + e.status),
-    {status: 502, knjStatus: e.status});
+    {status: 502, knjStatus: e.status, knjCode: e.knjCode || null});
   return e;
 };
 export const isKnjproRateLimited = e => e?.status === 429 || e?.code === 'knjpro_rate_limited';
@@ -175,6 +175,24 @@ export const sendKnjproText = (companyId, phone, text, {pauseAi = false, ...deps
   sendKnjproMessage(companyId, {to: phone, type: 'text', text, ...(pauseAi ? {pause_ai: true} : {})}, deps);
 export const sendKnjproMedia = (companyId, phone, media, {pauseAi = false, ...deps} = {}) =>
   sendKnjproMessage(companyId, {to: phone, ...media, ...(pauseAi ? {pause_ai: true} : {})}, deps);
+// POST /instances/{id}/messages/{message_id}/actions (KNJ PR #52).
+export async function sendKnjproMessageAction(companyId, knjMessageId, action, deps = {}) {
+  const {cfg, client} = deps.cfg && deps.client ? deps : await readyClient(companyId);
+  try {
+    return await client.messageAction(cfg.instance_id, knjMessageId, action);
+  } catch (e) { throw codedSendError(e); }
+}
+export const KNJ_ACTION_ERRORS = {
+  edit_expired: 'Ya pasaron los 15 minutos para editar este mensaje en WhatsApp',
+  revoke_expired: 'Ya pasaron las 48 horas para eliminar este mensaje para todos',
+  forward_unavailable: 'Este mensaje no se puede reenviar (tipo no reenviable o archivo ya no disponible en KNJ)',
+  invalid_destination: 'La conversación destino no existe en KNJ o no es válida para reenviar',
+  message_not_found: 'KNJ no encontró ese mensaje en esta instancia',
+  target_message_not_found: 'KNJ no encontró el mensaje destino en esta conversación',
+  quoted_message_not_found: 'KNJ no encontró el mensaje citado en esta conversación',
+  quote_unavailable: 'El mensaje citado ya no está en la caché de KNJ: reintentá sin citar',
+  invalid_action_target: 'Esa acción no aplica a este mensaje'
+};
 
 // Insert an outbound KNJ message row, tagging its origin (human/ai/campaign/
 // reminder/followup) when scripts/knjpro-parity.sql has been applied. If a
@@ -289,8 +307,59 @@ export async function ensureKnjproContactConversation(companyId, {phone, name, l
 
 // Store one normalized KNJ event (inbound, bot outbound or status echo).
 // Idempotent by external_id='knjpro:{instance}:{message_id}'.
+
+// message.reaction / message.edited / message.deleted (opt-in webhook
+// events, KNJ PR #52): they mutate an existing message, they are not new
+// chat messages. Reaction becomes its own marker row (chip in the UI);
+// edited/deleted rewrite the target row in place. Scoped to the company
+// that owns the instance (configByInstance already fail-closed upstream).
+export async function storeKnjproParityEvent(companyId, event, queryFn = query) {
+  const external = knjproExternalId(event.instance_id, event.message_id);
+  if (event.event === 'message.reaction') {
+    const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
+    if (!identity) return {stored: false};
+    const stamp = event.created_at ? Date.parse(event.created_at) : null;
+    const reactionExternal = external + ':reaction:' +
+      (Number.isFinite(stamp) ? stamp : encodeURIComponent(event.body));
+    const saved = await queryFn(
+      `INSERT INTO messages(conversation_id,direction,body,external_id)
+       VALUES($1,$2,$3,$4)
+       ON CONFLICT (external_id) WHERE external_id IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [identity.conversation_id, event.direction, event.body, reactionExternal]);
+    return {stored: Boolean(saved.rowCount), ...identity};
+  }
+  // edited / deleted: rewrite the target row (same company only).
+  const existing = await queryFn(
+    `SELECT m.id,m.body FROM messages m
+     JOIN conversations c ON c.id=m.conversation_id
+     WHERE m.external_id=$1 AND c.company_id=$2`, [external, companyId]);
+  if (existing.rowCount) {
+    const quotedLine = /^\[CRM_QUOTED:[^\]]*\]\n?/.exec(existing.rows[0].body || '')?.[0] || '';
+    const body = event.event === 'message.deleted'
+      ? '[Mensaje eliminado]'
+      : quotedLine + String(event.body || '').replace(/^\[CRM_QUOTED:[^\]]*\]\n?/, '');
+    await queryFn('UPDATE messages SET body=$2 WHERE id=$1', [existing.rows[0].id, body]);
+    return {stored: true, updated: true};
+  }
+  // Target not stored yet (missed webhook): keep the event visible as the
+  // message itself; history sync reconciles by external_id.
+  const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
+  if (!identity) return {stored: false};
+  const saved = await queryFn(
+    `INSERT INTO messages(conversation_id,direction,body,external_id,created_at)
+     VALUES($1,$2,$3,$4,COALESCE($5::timestamptz,now()))
+     ON CONFLICT (external_id) WHERE external_id IS NOT NULL
+     DO UPDATE SET body=EXCLUDED.body RETURNING id`,
+    [identity.conversation_id, event.direction, event.body, external, event.created_at || null]);
+  return {stored: Boolean(saved.rowCount), ...identity};
+}
+
 export async function storeKnjproEvent(companyId, event, {queryFn = query, countUnread = true, touchNow = false, sendDerivation = null} = {}) {
   if (!event?.phone && !event?.lid) return {stored: false};
+  if (['message.reaction', 'message.edited', 'message.deleted'].includes(event.event)) {
+    return storeKnjproParityEvent(companyId, event, queryFn);
+  }
   const identity = await ensureKnjproContactConversation(companyId, event, queryFn);
   if (!identity) return {stored: false};
   const external = knjproExternalId(event.instance_id, event.message_id);
@@ -871,6 +940,9 @@ export function registerKnjproSend(app, auth) {
     // New parity features degrade with a clear message while the KNJ side
     // is not deployed yet (400/404/422/501 from KNJ), never a bare 502 and
     // never a fake success. The composer keeps the draft/quote on error.
+    if (e?.knjCode && KNJ_ACTION_ERRORS[e.knjCode]) {
+      return res.status(409).json({error: KNJ_ACTION_ERRORS[e.knjCode], code: e.knjCode});
+    }
     if (feature && [400, 404, 422, 501].includes(e?.knjStatus)) {
       return res.status(501).json({code: 'knjpro_feature_unsupported',
         error: 'KNJ BOT CLOUD todavía no soporta ' + feature +
@@ -1015,7 +1087,7 @@ export function registerKnjproSend(app, auth) {
         req, req.params.id, req.body?.target_message_id || null);
       if (targetError || !target) return res.status(400).json({error: targetError || 'Falta el mensaje a reaccionar'});
       message = {to: number, type: 'reaction', reaction: emoji, target_message_id: target.knj_id};
-      storedBody = '[CRM_REACTION:' + enc(emoji) + ':' + enc(target.knj_id) + ']';
+      storedBody = '[CRM_REACTION:' + enc(emoji) + ':' + enc(target.knj_id) + ':own]';
       feature = 'reacciones';
     } else if (kind === 'location') {
       const latitude = Number(req.body?.latitude), longitude = Number(req.body?.longitude);
@@ -1050,6 +1122,107 @@ export function registerKnjproSend(app, auth) {
       await markHumanReply({companyId: req.user.company_id, conversationId: req.params.id, userId: req.user.id}, query);
     }
     res.status(201).json(saved);
+  }));
+
+
+  // Edit (own text, 15 min) / delete for everyone (own, 48 h) / forward to
+  // another existing conversation / read / typing. KNJ only; windows are
+  // checked here for a clear error and again by KNJ (stable codes above).
+  app.post('/api/conversations/:id/knjpro-message-action', auth, wrap(async (req, res) => {
+    if (!await requireKnjproProvider(req, res)) return;
+    const action = req.body?.action;
+    if (!['edit', 'delete', 'forward', 'read', 'typing'].includes(action)) {
+      return res.status(400).json({error: 'Acción no admitida'});
+    }
+    const c = await conversationForUser(req);
+    if (!c) return res.sendStatus(404);
+    const {quoted: target, error: targetError} = await resolveKnjTargetMessage(
+      req, req.params.id, req.body?.message_id || null);
+    if (targetError || !target) return res.status(400).json({error: targetError || 'Falta el mensaje'});
+    const row = (await query(
+      'SELECT id,body,direction,created_at FROM messages WHERE id=$1 AND conversation_id=$2',
+      [req.body.message_id, req.params.id])).rows[0];
+    const ageMs = Date.now() - new Date(row.created_at).getTime();
+    let payload, feature;
+    if (action === 'edit') {
+      if (row.direction !== 'outbound') return res.status(400).json({error: 'Solo se pueden editar mensajes propios'});
+      if (/\[CRM_MEDIA:|\[CRM_LOCATION:|\[CRM_CONTACT:|\[CRM_REACTION:/.test(row.body)) {
+        return res.status(400).json({error: 'Solo se puede editar texto, no adjuntos ni tarjetas'});
+      }
+      if (ageMs > 15 * 60 * 1000) return res.status(409).json({error: KNJ_ACTION_ERRORS.edit_expired, code: 'edit_expired'});
+      const text = String(req.body?.text || '').trim();
+      if (!text || text.length > 4096) return res.status(400).json({error: 'Texto de edición inválido'});
+      payload = {action, text: signHumanMessage(text, req.user.name)};
+      feature = 'editar mensajes';
+    } else if (action === 'delete') {
+      if (row.direction !== 'outbound') return res.status(400).json({error: 'Solo se pueden eliminar para todos los mensajes propios'});
+      if (ageMs > 48 * 3600 * 1000) return res.status(409).json({error: KNJ_ACTION_ERRORS.revoke_expired, code: 'revoke_expired'});
+      payload = {action};
+      feature = 'eliminar mensajes';
+    } else if (action === 'forward') {
+      if (/\[(CRM_LOCATION|CRM_CONTACT|CRM_REACTION):|\[CRM_MEDIA:(sticker|ptt):/.test(row.body)) {
+        return res.status(400).json({error: KNJ_ACTION_ERRORS.forward_unavailable, code: 'forward_unavailable'});
+      }
+      const destId = req.body?.destination_conversation_id;
+      if (!uuid(destId) || destId === req.params.id) {
+        return res.status(400).json({error: 'Elegí otra conversación destino para reenviar'});
+      }
+      const destArgs = [destId, req.user.company_id,
+        ...(req.user.role === 'agent' ? [req.user.id] : [])];
+      const dest = await query(
+        `SELECT c.id,c.contact_id,co.phone FROM conversations c
+         JOIN contacts co ON co.id=c.contact_id AND co.company_id=c.company_id
+         WHERE c.id=$1 AND c.company_id=$2 AND c.channel='whatsapp'` +
+        (req.user.role === 'agent' ? ' AND c.assignee_id=$3' : ''), destArgs);
+      if (!dest.rowCount) return res.sendStatus(404);
+      const destNumber = normalizeKnjproPhone(dest.rows[0].phone);
+      if (!destNumber) return res.status(400).json({error: KNJ_ACTION_ERRORS.invalid_destination, code: 'invalid_destination'});
+      if (await optedOut(req, dest.rows[0].contact_id)) {
+        return res.status(409).json({error: 'El contacto destino rechazó recibir mensajes de WhatsApp'});
+      }
+      // Human forward takes over the destination like any human send.
+      payload = {action, to: destNumber, pause_ai: true};
+      feature = 'reenviar mensajes';
+      req.knjForwardDest = {id: destId, number: destNumber};
+    } else if (action === 'read') {
+      if (row.direction !== 'inbound') return res.status(400).json({error: 'Solo se marca leído un mensaje entrante'});
+      payload = {action};
+      feature = 'marcar leído';
+    } else {
+      payload = {action, state: req.body?.state || 'composing'};
+      feature = 'escribiendo…';
+    }
+    let result;
+    try { result = await sendKnjproMessageAction(req.user.company_id, target.knj_id, payload); }
+    catch (e) { return sendError(res, e, feature); }
+    if (action === 'edit') {
+      const quotedLine = /^\[CRM_QUOTED:[^\]]*\]\n?/.exec(row.body || '')?.[0] || '';
+      const body = quotedLine + payload.text + '\n[CRM_EDITED]';
+      const updated = await query('UPDATE messages SET body=$2 WHERE id=$1 RETURNING *', [row.id, body]);
+      return res.json(updated.rows[0]);
+    }
+    if (action === 'delete') {
+      const updated = await query(
+        "UPDATE messages SET body='[Mensaje eliminado]' WHERE id=$1 RETURNING *", [row.id]);
+      return res.json(updated.rows[0]);
+    }
+    if (action === 'forward') {
+      const forwardedId = result?.data?.forwarded_message_id || result?.data?.id || null;
+      const cfg = await knjproCompanyConfig(req.user.company_id).catch(() => null);
+      const saved = await insertKnjproOutboundMessage({
+        conversationId: req.knjForwardDest.id, senderId: req.user.id,
+        body: row.body.replace(/^\[CRM_QUOTED:[^\]]*\]\n?/, ''),
+        externalId: forwardedId && cfg?.instance_id
+          ? knjproExternalId(cfg.instance_id, forwardedId) : null,
+        origin: 'human'});
+      await query('UPDATE conversations SET updated_at=now() WHERE id=$1', [req.knjForwardDest.id]);
+      await markKnjproAiPausedLocal(req.user.company_id, req.knjForwardDest.number, req.user.id);
+      const {markHumanReply} = await import('./human-takeover.js');
+      await markHumanReply({companyId: req.user.company_id,
+        conversationId: req.knjForwardDest.id, userId: req.user.id}, query);
+      return res.status(201).json(saved);
+    }
+    return res.json({ok: true, action});
   }));
 
   // Per-conversation AI pause toggle (human takeover). Agents may toggle

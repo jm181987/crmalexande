@@ -23,10 +23,14 @@ test('validateMessage accepts the KNJ parity contract shapes', () => {
   assert.deepEqual(
     validateMessage({to: TO, type: 'contact', contact: {name: 'Ana', phone: '+598 99 123 456'}}).contact,
     {name: 'Ana', phone: '59899123456'});
-  for (const type of ['sticker', 'ptt']) {
-    assert.equal(validateMessage({to: TO, type, media_url: 'https://example.com/a.webp',
-      quoted_message_id: 'ABC123'}).type, type);
-  }
+  assert.equal(validateMessage({to: TO, type: 'sticker', media_url: 'https://example.com/a.webp',
+    quoted_message_id: 'ABC123'}).type, 'sticker');
+  // Real KNJ contract: voice note is type:'audio' + ptt:true.
+  assert.deepEqual(validateMessage({to: TO, type: 'ptt', media_url: 'https://example.com/a.ogg',
+    filename: 'a.ogg', caption: 'x'}),
+    {to: TO, type: 'audio', ptt: true, media_url: 'https://example.com/a.ogg'});
+  assert.equal(validateMessage({to: TO, type: 'audio', ptt: true,
+    media_url: 'https://example.com/a.ogg'}).ptt, true);
 });
 
 test('validateMessage rejects invalid parity payloads', () => {
@@ -54,7 +58,7 @@ test('inbound reaction/location/contact/quote normalize to markers', () => {
   const reaction = webhook({type: 'reaction', reaction: {text: '👍', target_message_id: 'ABC'}});
   assert.match(reaction.body, /^\[CRM_REACTION:/);
   assert.ok(reaction.body.includes(encodeURIComponent('👍')));
-  assert.ok(reaction.body.includes(':ABC]'));
+  assert.ok(reaction.body.includes(':ABC:contact]'));
   const location = webhook({type: 'location',
     location: {latitude: -30.9, longitude: -55.5, name: 'Plaza [x]'}});
   assert.match(location.body, /^\[CRM_LOCATION:-30\.9:-55\.5:/);
@@ -140,4 +144,76 @@ test('UI exposes camera/mic/sticker/location/contact/quote/reaction, KNJ-only', 
   }
   // No new polling was added for parity features.
   assert.ok(!ui.includes('knjpro-action\',\'GET\''));
+});
+
+test('message actions validate and webhook subscribes six events', async () => {
+  const {validateMessageAction, validateWebhookConfig, KNJ_WEBHOOK_EVENTS} =
+    await import('../server/knjpro.js');
+  assert.deepEqual(validateMessageAction({action: 'edit', text: ' corregido '}),
+    {action: 'edit', text: 'corregido'});
+  assert.deepEqual(validateMessageAction({action: 'forward', to: '+59899123456', pause_ai: true}),
+    {action: 'forward', to: '59899123456', pause_ai: true});
+  assert.deepEqual(validateMessageAction({action: 'typing'}), {action: 'typing', state: 'composing'});
+  assert.throws(() => validateMessageAction({action: 'pin'}));
+  assert.throws(() => validateMessageAction({action: 'edit', text: ' '}));
+  assert.equal(KNJ_WEBHOOK_EVENTS.length, 6);
+  const wh = validateWebhookConfig({url: 'https://crm.example.com/api/webhooks/knjpro',
+    secret: 's'.repeat(32)});
+  assert.deepEqual(wh.events, KNJ_WEBHOOK_EVENTS);
+  const admin = src('server/knjpro-admin.js');
+  assert.match(admin, /WEBHOOK_EVENTS = KNJ_WEBHOOK_EVENTS/);
+  assert.match(admin, /message\.reaction.*message\.edited.*message\.deleted/s);
+  assert.ok(src('src/knjpro-panel.jsx').includes("'message.reaction', 'message.edited', 'message.deleted'"));
+});
+
+test('inbound reaction/edited/deleted events normalize and store as mutations', async () => {
+  const reaction = normalizeKnjproWebhook({event: 'message.reaction', instance_id: '3',
+    message: {id: 'ABC', phone: TO, direction: 'in', type: 'reaction',
+      reaction: {emoji: '❤️', target_message_id: 'ABC', from_me: false}}});
+  assert.equal(reaction.event, 'message.reaction');
+  assert.match(reaction.body, /:ABC:contact\]$/);
+  const edited = normalizeKnjproWebhook({event: 'message.edited', instance_id: '3',
+    message: {id: 'ABC', phone: TO, direction: 'in', type: 'text', body: 'nuevo', edited: true}});
+  assert.equal(edited.body, 'nuevo\n[CRM_EDITED]');
+  const deleted = normalizeKnjproWebhook({event: 'message.deleted', instance_id: '3',
+    message: {id: 'ABC', phone: TO, direction: 'in', deleted: true}});
+  assert.equal(deleted.body, '[Mensaje eliminado]');
+  // ptt flag + quoted flat fields from KNJ history/webhook
+  const voice = webhook({type: 'audio', ptt: true, media_url: 'https://cdn.example.com/v.ogg',
+    quoted_message_id: 'Q9', quoted_preview: '¿Precio?'});
+  assert.match(voice.body, /\[CRM_QUOTED:Q9:/);
+  assert.match(voice.body, /\[CRM_MEDIA:ptt:/);
+
+  const {storeKnjproEvent} = await import('../server/knjpro-messaging.js');
+  const calls = [];
+  const queryFn = async (sql, args) => {
+    calls.push([sql, args]);
+    if (/FROM contacts/.test(sql)) return {rowCount: 1, rows: [{id: 'c1', name: 'Ana', phone: TO, push_name: null}]};
+    if (/FROM conversations/.test(sql) && /contact_id/.test(sql)) return {rowCount: 1, rows: [{id: 'conv1', assignee_id: null}]};
+    if (/SELECT m\.id,m\.body FROM messages/.test(sql)) return {rowCount: 1, rows: [{id: 'm1', body: 'viejo'}]};
+    return {rowCount: 1, rows: [{id: 'x'}]};
+  };
+  const r1 = await storeKnjproEvent('company-1', reaction, {queryFn});
+  assert.equal(r1.stored, true);
+  assert.ok(calls.some(([sql, args]) => /INSERT INTO messages/.test(sql) &&
+    String(args[3]).includes(':reaction:')), 'reaction stored as separate marker row');
+  calls.length = 0;
+  const r2 = await storeKnjproEvent('company-1', edited, {queryFn});
+  assert.equal(r2.updated, true);
+  assert.ok(calls.some(([sql, args]) => /UPDATE messages SET body/.test(sql) &&
+    String(args[1]).includes('[CRM_EDITED]')));
+});
+
+test('message-action route gates windows, destination scope and errors', () => {
+  const server = src('server/knjpro-messaging.js');
+  assert.match(server, /knjpro-message-action/);
+  assert.match(server, /15 \* 60 \* 1000/);
+  assert.match(server, /48 \* 3600 \* 1000/);
+  assert.match(server, /edit_expired/);
+  assert.match(server, /KNJ_ACTION_ERRORS\[e\.knjCode\]/);
+  assert.equal(actionForRequest('POST', '/api/conversations/abc/knjpro-message-action'), 'edit');
+  const ui = src('src/main.jsx');
+  for (const needle of ['knjLabels.edit', 'deleteMessage', 'forwardMessage', 'wa-deleted']) {
+    assert.ok(ui.includes(needle), 'missing UI piece: ' + needle);
+  }
 });
