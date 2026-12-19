@@ -40,7 +40,7 @@ export function nextPollDelay({baseMs, failures = 0, retryAfterSeconds = null, m
 
 // KNJ history sync for one conversation: at most once per TTL per
 // conversation, never while the tab is hidden.
-export const KNJ_SYNC_TTL_MS = 5 * 60 * 1000;
+export const KNJ_SYNC_TTL_MS = 15 * 60 * 1000;
 export function shouldKnjSync({lastAt = 0, now = Date.now(), hidden = false, ttlMs = KNJ_SYNC_TTL_MS} = {}) {
   if (hidden) return false;
   return now - (Number(lastAt) || 0) >= ttlMs;
@@ -78,4 +78,11 @@ export function isIdempotentRetry(url, method = 'GET') {
   if (verb === 'PUT' && /\/knjpro-ai$/.test(url)) return true;
   if (verb === 'POST' && /\/knjpro-sync$/.test(url)) return true;
   return false;
+}
+
+// Spread synchronized tabs out: +/-20% jitter so N tabs opened together do
+// not hit the limiter in the same second every cycle.
+export function pollDelayWithJitter(baseMs, random = Math.random) {
+  const base = Math.max(1000, Number(baseMs) || 5000);
+  return Math.round(base * (0.8 + 0.4 * Math.min(1, Math.max(0, random()))));
 }
