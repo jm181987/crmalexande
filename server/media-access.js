@@ -20,3 +20,21 @@ export function mediaAuthorized(req,kind){
  const expected=Buffer.from(mac(kind,req.params.id,exp),'hex'),actual=Buffer.from(sig,'hex');
  return timingSafeEqual(expected,actual);
 }
+// HTTP Range for audio/video seeking. Returns {start,end}, null for a full
+// response, or false for an unsatisfiable range.
+export function mediaRange(header,length){
+ if(!header||!length)return null;
+ const match=/^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+ if(!match||(!match[1]&&!match[2]))return null;
+ let start,end;
+ if(!match[1]){
+  const suffix=Number(match[2]);
+  if(!suffix)return false;
+  start=Math.max(0,length-suffix);end=length-1;
+ }else{
+  start=Number(match[1]);
+  end=match[2]?Math.min(Number(match[2]),length-1):length-1;
+ }
+ if(start>=length||end<start)return false;
+ return {start,end};
+}

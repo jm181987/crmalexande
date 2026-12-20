@@ -60,7 +60,7 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
   if (typeof token !== 'string' || !/^[a-fA-F0-9]{64}$/.test(token)) {
     throw new TypeError('Invalid KNJ token format');
   }
-  async function requestOnce(path, { method = 'GET', body, png = false, image = false } = {}) {
+  async function requestOnce(path, { method = 'GET', body, png = false, image = false, attachment = false } = {}) {
     const release = await acquireKnjproSlot(token, Math.max(1, maxConcurrent));
     let response;
     try {
@@ -70,7 +70,8 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
         signal: AbortSignal.timeout(15000),
         headers: {
           Authorization: 'Bearer ' + token,
-          Accept: png ? 'image/png' : image ? 'image/jpeg,image/png,image/webp' : 'application/json',
+          Accept: png ? 'image/png' : image ? 'image/jpeg,image/png,image/webp'
+            : attachment ? 'audio/*,video/*,image/*,application/pdf' : 'application/json',
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
@@ -106,6 +107,19 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
       const content = Buffer.from(await response.arrayBuffer());
       if (!content.length || content.length > 256 * 1024) throw new Error('Unexpected profile photo size');
       return {content, mime};
+    }
+    if (attachment) {
+      const mime = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const content = Buffer.from(await response.arrayBuffer());
+      if (!content.length || content.length > 32 * 1024 * 1024) {
+        throw new Error('Unexpected attachment size');
+      }
+      const disposition = String(response.headers.get('content-disposition') || '');
+      const star = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+      const plain = /filename="?([^";]+)"?/i.exec(disposition);
+      let filename = null;
+      try { filename = star ? decodeURIComponent(star[1]) : plain?.[1] || null; } catch {}
+      return {content, mime, filename};
     }
     if (response.status === 204) return {data:null};
     return response.json();
@@ -162,6 +176,13 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
       '/instances/' + id(instanceId) + '/conversations/' +
       (/^\d{5,20}@lid$/.test(String(contact)) ? encodeURIComponent(contact) : phoneSegment(contact)) +
       '/profile-photo', {image: true}),
+    // Archived attachment bytes for one received message (audio/video/
+    // image/document/sticker), by WhatsApp message id. Contact may be a
+    // phone or a LID JID, same as profilePhoto.
+    attachment: (instanceId, contact, messageId) => request(
+      '/instances/' + id(instanceId) + '/conversations/' +
+      (/^\d{5,20}@lid$/.test(String(contact)) ? encodeURIComponent(contact) : phoneSegment(contact)) +
+      '/messages/' + messageIdSegment(messageId) + '/attachment', {attachment: true}),
     setConversationAi: (instanceId, phone, ai) => request('/instances/' + id(instanceId) + '/conversations/' + phoneSegment(phone) + '/ai', {method: 'PATCH', body: validateConversationAi(ai)}),
     getWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook'),
     setWebhook: (instanceId, webhook) => request('/instances/' + id(instanceId) + '/webhook', {method: 'PUT', body: validateWebhookConfig(webhook)}),
@@ -590,6 +611,10 @@ function normalizeKnjproMessageBody(m, payload) {
   if (/^\[CRM_(MEDIA|QUOTED|LOCATION|CONTACT|REACTION):/.test(body)) body = '';
   const validMediaUrl = mediaUrl && mediaUrl.length <= 2000 && /^https:\/\/[^\s<>\[\]]+$/.test(mediaUrl)
     ? mediaUrl : null;
+  // KNJ labels a caption-less media body '[Audio]'/'[Imagen]'/'[Video]'...
+  // The player replaces that label; keeping it would show both.
+  if (MEDIA_TYPES.includes(type) &&
+      /^\[(Audio|Imagen|Video|Documento|Sticker|Archivo no compatible|WhatsApp \w+)\]$/.test(body)) body = '';
   const parts = [];
   const quoted = quotedMarker(m, payload);
   if (quoted) parts.push(quoted);
@@ -600,10 +625,25 @@ function normalizeKnjproMessageBody(m, payload) {
   if (location) parts.push(location);
   const contact = contactMarker(m, payload, type);
   if (contact) parts.push(contact);
-  if (MEDIA_TYPES.includes(type) && validMediaUrl) {
+  if (MEDIA_TYPES.includes(type)) {
     const filename = String(firstString(m.filename, m.file_name, m.fileName, mediaObj.filename, mediaObj.name) || 'Archivo multimedia')
       .replace(/[\[\]\r\n]/g, '').slice(0, 160);
-    parts.push('[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']');
+    if (validMediaUrl) {
+      parts.push('[CRM_MEDIA:' + type + ':' + validMediaUrl + ':' + filename + ']');
+    } else {
+      // Real KNJ contract: media:{kind,mimetype,filename} with NO url. The
+      // bytes stay archived in KNJ; a pending marker lets the chat render a
+      // player whose source is the CRM endpoint that downloads + stores the
+      // attachment on first play. Inbound only: bot/human outbound media is
+      // not archived the same way and already renders from its own marker.
+      const origin = String(firstString(m.origin, payload?.origin) || '').toLowerCase();
+      const dir = String(m.direction ?? payload?.direction ?? '').toLowerCase();
+      const outbound = ['bot', 'human', 'ai', 'assistant', 'ia', 'agent', 'crm',
+        'operator', 'manual', 'campaign', 'broadcast', 'reminder', 'appointment']
+        .includes(origin) || ['out', 'outbound', 'outgoing', 'sent'].includes(dir) ||
+        m.from_me === true || m.fromMe === true;
+      if (!outbound) parts.push('[CRM_MEDIA:' + type + ':knj-pending:' + filename + ']');
+    }
   }
   if (m.deleted === true || payload?.deleted === true) {
     return {type, body: '[Mensaje eliminado]', media_url: null};
