@@ -1,4 +1,4 @@
-import {signedMediaPath,mediaAuthorized} from './media-access.js';
+import {signedMediaPath,mediaAuthorized,mediaRange} from './media-access.js';
 import crypto from 'node:crypto';
 import {query,tenantContext} from './db.js';
 import {routeInboundByArea,maybeSendDerivationNotice,signHumanMessage} from './agent-areas.js';
@@ -299,7 +299,13 @@ export function registerEvolutionInstances(app,auth){
   const args=[req.params.id,req.params.mediaId,req.user.company_id,...(req.user.role==='agent'?[req.user.id]:[])];
   const m=await query("SELECT f.mime,f.content FROM crm_chat_media f JOIN conversations c ON c.id=f.conversation_id WHERE c.id=$1 AND f.id=$2 AND c.company_id=$3 AND f.company_id=$3 AND f.status='ready'"+(req.user.role==='agent'?' AND c.assignee_id=$4':''),args);
   if(!m.rowCount)return res.sendStatus(404);
-  res.set('Content-Type',m.rows[0].mime);res.set('Content-Disposition','inline');res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private,no-store');res.send(m.rows[0].content);
+  const content=m.rows[0].content,range=mediaRange(req.headers.range,content.length);
+  res.set('Content-Type',m.rows[0].mime);res.set('Content-Disposition','inline');res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private,no-store');res.set('Accept-Ranges','bytes');
+  if(range===false){res.set('Content-Range','bytes */'+content.length);return res.sendStatus(416)}
+  const payload=range?content.subarray(range.start,range.end+1):content;
+  res.set('Content-Length',payload.length);
+  if(range){res.set('Content-Range','bytes '+range.start+'-'+range.end+'/'+content.length);res.status(206)}
+  res.end(req.method==='HEAD'?undefined:payload);
  }));
  app.get('/api/chat-media',auth,safe(async(req,res)=>{if(req.user.role==='agent')return res.sendStatus(403);const x=await query("SELECT id,filename,mime,COALESCE(NULLIF(size_bytes,0),octet_length(content))::bigint AS size_bytes,created_at,status FROM crm_chat_media WHERE company_id=$1 ORDER BY created_at DESC LIMIT 200",[req.user.company_id]);res.json(x.rows)}));
  app.delete('/api/chat-media/:id',auth,safe(async(req,res)=>{if(!['owner','manager'].includes(req.user.role)&&req.actionPermissions?.['inventory.files_manage']!==true)return res.sendStatus(403);if(!mediaUuid(req.params.id))return res.sendStatus(404);const x=await query('DELETE FROM crm_chat_media WHERE id=$1 AND company_id=$2 RETURNING id',[req.params.id,req.user.company_id]);if(!x.rowCount)return res.sendStatus(404);res.json({deleted:true})}));

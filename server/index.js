@@ -33,6 +33,7 @@ import {createRequestCounter,routeTemplate} from './request-metrics.js';
 import {createRequestLimiter} from './request-limiter.js';
 import {conversationListRows,conversationAgentsRows,chatMessageRows} from './conversation-queries.js';
 import {registerConversationAvatar} from './conversation-avatar.js';
+import {registerKnjMedia} from './knj-media.js';
 import {registerAgentAreaRoutes,cleanAreaName,cleanAreaList} from './agent-areas.js';
 import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
 import {reactivateConversation,startAiReactivationScheduler} from './ai-reactivation.js';
@@ -929,6 +930,7 @@ app.patch('/api/opportunities/:id/stage',auth,asyncRoute(async(req,res)=>{
 }));
 app.get('/api/conversations',auth,asyncRoute(async(req,res)=>{res.json(await conversationListRows(req.user,query));}));
 registerConversationAvatar(app,{auth,query,asyncRoute});
+registerKnjMedia(app,{auth,query,asyncRoute});
 // Combined Conversaciones poll: one request per tick instead of separate
 // list/messages/agents timers. List/agents ride along only when asked (or
 // when new messages arrived, so previews/unread stay current).
