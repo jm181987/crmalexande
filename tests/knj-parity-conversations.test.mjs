@@ -146,7 +146,7 @@ test('UI exposes camera/mic/sticker/location/contact/quote/reaction, KNJ-only', 
   assert.ok(!ui.includes('knjpro-action\',\'GET\''));
 });
 
-test('message actions validate and webhook subscribes six events', async () => {
+test('message actions validate and webhook subscribes message + appointment events', async () => {
   const {validateMessageAction, validateWebhookConfig, KNJ_WEBHOOK_EVENTS} =
     await import('../server/knjpro.js');
   assert.deepEqual(validateMessageAction({action: 'edit', text: ' corregido '}),
@@ -156,7 +156,7 @@ test('message actions validate and webhook subscribes six events', async () => {
   assert.deepEqual(validateMessageAction({action: 'typing'}), {action: 'typing', state: 'composing'});
   assert.throws(() => validateMessageAction({action: 'pin'}));
   assert.throws(() => validateMessageAction({action: 'edit', text: ' '}));
-  assert.equal(KNJ_WEBHOOK_EVENTS.length, 6);
+  assert.equal(KNJ_WEBHOOK_EVENTS.length, 9); // 6 message + 3 appointment (agenda sync)
   const wh = validateWebhookConfig({url: 'https://crm.example.com/api/webhooks/knjpro',
     secret: 's'.repeat(32)});
   assert.deepEqual(wh.events, KNJ_WEBHOOK_EVENTS);

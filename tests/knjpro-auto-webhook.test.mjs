@@ -97,7 +97,7 @@ test('saving Barão bot 4 registers webhook automatically, re-save does not dupl
   assert.equal(set.length, 1);
   assert.equal(set[0][1], '4');
   assert.equal(set[0][2].url, 'https://crm.example.com/api/webhooks/knjpro');
-  assert.deepEqual(set[0][2].events, ['message.received', 'message.sent', 'message.status', 'message.reaction', 'message.edited', 'message.deleted']);
+  assert.deepEqual(set[0][2].events, ['message.received', 'message.sent', 'message.status', 'message.reaction', 'message.edited', 'message.deleted', 'appointment.created', 'appointment.updated', 'appointment.cancelled']);
   assert.ok(set[0][2].secret.length >= 32);
   assert.ok(!JSON.stringify(r.body).includes(set[0][2].secret), 'secret never returned');
   assert.equal(h.settings.get('crm-barao').webhook_secret_encrypted, 'enc:' + set[0][2].secret);

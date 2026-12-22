@@ -302,7 +302,7 @@ export default function KnjproPanel({lang = 'es', companyName = null}) {
     setBusy(true);
     try {
       const secret = webhookForm.secret.length >= 16 ? webhookForm.secret : [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, '0')).join('');
-      const result = await webhookCall('PUT', {url: webhookForm.url, secret, events: ['message.received', 'message.sent', 'message.status', 'message.reaction', 'message.edited', 'message.deleted'], enabled: true, confirm: true});
+      const result = await webhookCall('PUT', {url: webhookForm.url, secret, events: ['message.received', 'message.sent', 'message.status', 'message.reaction', 'message.edited', 'message.deleted', 'appointment.created', 'appointment.updated', 'appointment.cancelled'], enabled: true, confirm: true});
       setWebhookForm(f => ({...f, secret: ''}));
       setNotice(t.webhookSaved + (result.message_sent_supported === false ? ' (message.sent aún no soportado por KNJ: las respuestas del bot llegan por sincronización de historial)' : ''));
       await refreshConfig();

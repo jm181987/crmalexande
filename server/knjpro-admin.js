@@ -105,7 +105,7 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     if (!cfg.token || !NUM.test(cfg.instance_id || '')) { res.status(503).json({error: 'KNJ sin configurar: falta instancia o token', code: 'knjpro_not_configured'}); return null; }
     return {...cfg, client: createClient({token: cfg.token})};
   }
-  const WEBHOOK_EVENTS = KNJ_WEBHOOK_EVENTS; // six events: parity reaction/edited/deleted are opt-in in KNJ
+  const WEBHOOK_EVENTS = KNJ_WEBHOOK_EVENTS; // message events + appointment.* agenda sync
   function webhookOrigin(req) {
     const candidates = [deps.webhookOrigin, process.env.PUBLIC_APP_URL,
       process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL : null,
@@ -123,8 +123,13 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     try { return {remote: await client.setWebhook(instanceId, webhook), events}; }
     catch (e) {
       if (![400, 422].includes(e?.status)) throw e;
-      // Older KNJ without parity events (or without message.sent): degrade
-      // the subscription instead of failing registration entirely.
+      // Older KNJ without agenda/parity events (or without message.sent):
+      // degrade the subscription instead of failing registration entirely.
+      const agenda = ['appointment.created', 'appointment.updated', 'appointment.cancelled'];
+      if (events.some(ev => agenda.includes(ev))) {
+        events = events.filter(ev => !agenda.includes(ev));
+        return setWebhookWithFallback(client, instanceId, {...webhook, events});
+      }
       const parity = ['message.reaction', 'message.edited', 'message.deleted'];
       if (events.some(ev => parity.includes(ev))) {
         events = events.filter(ev => !parity.includes(ev));
