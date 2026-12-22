@@ -39,6 +39,7 @@ import {registerHumanTakeoverRoutes,releaseToAi} from './human-takeover.js';
 import {reactivateConversation,startAiReactivationScheduler} from './ai-reactivation.js';
 import {PERMISSION_MODULES,resolvePermissions,permissionAllows,seedDefaultPermissions,moduleKeyForPath,actionForRequest,ACTION_PERMISSION_GROUPS,ACTION_PERMISSIONS,defaultPermissionsForRole,defaultActionPermissions,actionPermissionForRequest,validateActionPermissions,ensureUserPermissionSchema,loadUserPermissions} from './user-permissions.js';
 import {assignmentAlertScope,shapeAssignmentAlert} from './assignment-alerts.js';
+import {recordLostOpportunity,fetchLostAlerts} from './lost-opportunity-alerts.js';
 import {createAuthCache} from './auth-cache.js';
 import {syncContactOpportunitySafe,backfillContactOpportunitiesSafe} from './contact-opportunity-sync.js';
 import {DEFAULT_STAGES,ensureDefaultPipelineSafe} from './pipeline-stages.js';
@@ -77,6 +78,16 @@ app.use('/api',(req,res,next)=>{
 const asyncRoute=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
 const valid=s=>typeof s==='string'&&s.trim().length>0;
 const agent=u=>u.role==='agent';
+// Perdido con motivo -> aviso al gestor (owner/manager) en el poll existente.
+// Never blocks saving the opportunity: a failed notice is logged, not fatal.
+const notifyLostOpportunity=async(req,opportunity,lostReason)=>{
+ try{
+  const info=await query('SELECT c.name AS contact_name,ow.name AS owner_name FROM contacts c LEFT JOIN users ow ON ow.id=$3 AND ow.company_id=$2 WHERE c.id=$1 AND c.company_id=$2',[opportunity.contact_id,req.user.company_id,opportunity.owner_id||null]);
+  const payload={companyId:req.user.company_id,actor:req.user,opportunity:{...opportunity,owner_name:info.rows[0]?.owner_name||null},contactName:info.rows[0]?.contact_name||null,lostReason};
+  try{await recordLostOpportunity(query,payload)}
+  catch(e){if(e?.code!=='42P01')throw e;await ensureUserPermissionSchema(query);await recordLostOpportunity(query,payload)}
+ }catch(e){console.warn('Lost opportunity manager notice failed',e.code||e.message)}
+};
 const ownerSql=(u,column='owner_id',start=2)=>agent(u)?' AND '+column+'=$'+start:'';
 const p=u=>agent(u)?[u.company_id,u.id]:[u.company_id];
 // An agent works his own contacts AND the contacts whose chat is assigned
@@ -594,8 +605,15 @@ app.get('/api/dashboard/whatsapp-incoming',auth,asyncRoute(async(req,res)=>{
    assignments=a.rows.reverse().map(row=>shapeAssignmentAlert(row,u.id));
   }catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
  }
+ // Perdido notices ride this same poll too: owner/manager only, company-scoped.
+ let lost_alerts=[];
+ const lostSince=String(req.query.lost_since||'');
+ if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(lostSince)&&Number.isFinite(Date.parse(lostSince))){
+  try{lost_alerts=await fetchLostAlerts(query,u,lostSince)}
+  catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}
+ }
  res.set('Cache-Control','no-store');
- res.json({items:r.rows,assignments});
+ res.json({items:r.rows,assignments,lost_alerts});
 }));
 // Tenant-scoped WhatsApp audit: do not guess the origin of webhook outbound messages.
 app.get('/api/dashboard/whatsapp-activity',auth,asyncRoute(async(req,res)=>{
@@ -901,12 +919,14 @@ app.post('/api/opportunities/bulk-from-contacts',auth,asyncRoute(async(req,res)=
  res.status(201).json({created:result.rowCount,skipped:contact_ids.length-result.rowCount,contact_ids:result.rows.map(x=>x.contact_id)});
 }));
 app.post('/api/opportunities',auth,asyncRoute(async(req,res)=>{
- const {contact_id,pipeline_id,stage_id,title,value=0}=req.body;
+ const {contact_id,pipeline_id,stage_id,title,value=0,lost_reason}=req.body;
  if(!valid(title)||!Number.isFinite(Number(value))||Number(value)<0)return res.status(400).json({error:'Invalid opportunity'});
  const par=p(req.user),contact=await query('SELECT id FROM contacts WHERE company_id=$1'+contactScope(req.user)+' AND id=$'+(par.length+1),[...par,contact_id]);
  const stage=await query('SELECT s.status FROM stages s JOIN pipelines p ON p.id=s.pipeline_id WHERE s.id=$1 AND s.pipeline_id=$2 AND p.company_id=$3',[stage_id,pipeline_id,req.user.company_id]);
  if(!contact.rowCount||!stage.rowCount)return res.status(400).json({error:'Invalid contact or pipeline stage'});
- const r=await query('INSERT INTO opportunities(company_id,pipeline_id,stage_id,contact_id,owner_id,title,value,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[req.user.company_id,pipeline_id,stage_id,contact_id,req.user.id,title.trim(),value,stage.rows[0].status]);void notifyTelegram(req.user.company_id,'new_opportunity','Oportunidad: '+r.rows[0].title+' · Valor: '+r.rows[0].value+' · Creada por: '+req.user.name);res.status(201).json(r.rows[0]);
+ // No bypass: creating directly in Perdido also requires the reason.
+ if(stage.rows[0].status==='lost'&&!valid(lost_reason))return res.status(400).json({error:'Loss reason required'});
+ const r=await query('INSERT INTO opportunities(company_id,pipeline_id,stage_id,contact_id,owner_id,title,value,status,lost_reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',[req.user.company_id,pipeline_id,stage_id,contact_id,req.user.id,title.trim(),value,stage.rows[0].status,stage.rows[0].status==='lost'?lost_reason.trim():null]);void notifyTelegram(req.user.company_id,'new_opportunity','Oportunidad: '+r.rows[0].title+' · Valor: '+r.rows[0].value+' · Creada por: '+req.user.name);if(r.rows[0].status==='lost')await notifyLostOpportunity(req,r.rows[0],lost_reason);res.status(201).json(r.rows[0]);
 }));
 app.patch('/api/opportunities/:id',auth,asyncRoute(async(req,res)=>{
  const {title,value,contact_id}=req.body||{};
@@ -921,12 +941,14 @@ app.delete('/api/opportunities/:id',auth,asyncRoute(async(req,res)=>{
 }));
 app.patch('/api/opportunities/:id/stage',auth,asyncRoute(async(req,res)=>{
  const {stage_id,lost_reason}=req.body;
- const stage=await query('SELECT s.status FROM stages s JOIN opportunities o ON o.pipeline_id=s.pipeline_id WHERE s.id=$1 AND o.id=$2 AND o.company_id=$3',[stage_id,req.params.id,req.user.company_id]);
+ const stage=await query('SELECT s.status,o.status AS previous_status FROM stages s JOIN opportunities o ON o.pipeline_id=s.pipeline_id WHERE s.id=$1 AND o.id=$2 AND o.company_id=$3',[stage_id,req.params.id,req.user.company_id]);
  if(!stage.rowCount)return res.status(400).json({error:'Invalid stage'});
- const status=stage.rows[0].status;if(status==='lost'&&!valid(lost_reason))return res.status(400).json({error:'Loss reason required'});
- const args=[req.params.id,req.user.company_id,stage_id,status,status==='lost'?lost_reason:null,...(agent(req.user)?[req.user.id]:[])];
+ const status=stage.rows[0].status,previous_status=stage.rows[0].previous_status;if(status==='lost'&&!valid(lost_reason))return res.status(400).json({error:'Loss reason required'});
+ const args=[req.params.id,req.user.company_id,stage_id,status,status==='lost'?lost_reason.trim():null,...(agent(req.user)?[req.user.id]:[])];
  const r=await query('UPDATE opportunities SET stage_id=$3,status=$4,lost_reason=$5,updated_at=now() WHERE id=$1 AND company_id=$2'+(agent(req.user)?' AND (owner_id=$6 OR EXISTS(SELECT 1 FROM conversations cv WHERE cv.contact_id=opportunities.contact_id AND cv.company_id=opportunities.company_id AND cv.assignee_id=$6))':'')+' RETURNING *',args);
- if(!r.rowCount)return res.status(404).json({error:'Opportunity not found'});res.json(r.rows[0]);
+ if(!r.rowCount)return res.status(404).json({error:'Opportunity not found'});
+ if(status==='lost'&&previous_status!=='lost')await notifyLostOpportunity(req,r.rows[0],lost_reason);
+ res.json(r.rows[0]);
 }));
 app.get('/api/conversations',auth,asyncRoute(async(req,res)=>{res.json(await conversationListRows(req.user,query));}));
 registerConversationAvatar(app,{auth,query,asyncRoute});
