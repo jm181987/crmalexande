@@ -1,5 +1,6 @@
 import {createHmac, timingSafeEqual, createHash} from 'node:crypto';
 import {createRequestCounter, routeTemplate} from './request-metrics.js';
+import {KNJ_APPOINTMENT_EVENTS, validateKnjAppointmentSync} from './agenda-sync.js';
 // Aggregated [req-count knj] log line per minute: CRM -> KNJ call volume
 // by route template, with 429s counted separately.
 const knjRequestCounter = createRequestCounter({label: 'req-count knj'});
@@ -52,7 +53,9 @@ const knjproRetryable = (method, path) =>
   method === 'GET' || method === 'HEAD' ||
   (method === 'PATCH' && /\/conversations\/[^/]+\/ai$/.test(path)) ||
   (method === 'PATCH' && /\/bots\/[^/]+\/settings$/.test(path)) ||
-  (method === 'PUT' && /\/webhook$/.test(path));
+  (method === 'PUT' && /\/webhook$/.test(path)) ||
+  // Agenda sync upsert (explicit desired state, keyed by CRM id).
+  (method === 'PUT' && /\/appointments\/[^/]+$/.test(path));
 
 export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
   sleepImpl = ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -187,6 +190,17 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     getWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook'),
     setWebhook: (instanceId, webhook) => request('/instances/' + id(instanceId) + '/webhook', {method: 'PUT', body: validateWebhookConfig(webhook)}),
     deleteWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook', {method: 'DELETE'}),
+    // Agenda sync CRM -> KNJ: idempotent upsert keyed by the CRM
+    // appointment id. A CRM delete pushes the same PUT with
+    // status:'cancelled' (never an HTTP DELETE) so KNJ keeps the
+    // cancelled record and frees the slot. Rows with source='knj'
+    // are never pushed (anti-loop, see server/agenda-sync.js).
+    syncAppointment: (instanceId, appointmentId, body) => request(
+      '/instances/' + id(instanceId) + '/appointments/' + appointmentIdSegment(appointmentId),
+      {method: 'PUT', body: validateKnjAppointmentSync(body)}),
+    deleteAppointment: (instanceId, appointmentId, body) => request(
+      '/instances/' + id(instanceId) + '/appointments/' + appointmentIdSegment(appointmentId),
+      {method: 'PUT', body: validateKnjAppointmentSync({...body, status: 'cancelled'})}),
     action: (instanceId, action, confirm = false) => {
       if (!['start', 'stop', 'restart', 'relink'].includes(action)) throw new TypeError('Invalid action');
       if (confirm !== true) throw new Error('Explicit confirmation required');
@@ -306,6 +320,11 @@ export function validateConfig(body){
 }
 
 
+const appointmentIdSegment = value => {
+  const s = String(value ?? '');
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(s)) throw new TypeError('Invalid appointment ID');
+  return encodeURIComponent(s);
+};
 const messageIdSegment = value => {
   const s = String(value ?? '');
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(s)) throw new TypeError('Invalid KNJ message ID');
@@ -409,7 +428,9 @@ export function validateMessageAction(action) {
   return out;
 }
 export const KNJ_WEBHOOK_EVENTS = ['message.received', 'message.sent', 'message.status',
-  'message.reaction', 'message.edited', 'message.deleted'];
+  'message.reaction', 'message.edited', 'message.deleted',
+  // Agenda sync: bot bookings land in the CRM calendar (source='knj').
+  ...KNJ_APPOINTMENT_EVENTS];
 export function validateWebhookConfig(webhook) {
   if (!webhook || typeof webhook !== 'object' || Array.isArray(webhook)) throw new TypeError('Invalid webhook config');
   let url;
@@ -683,6 +704,9 @@ export function normalizeKnjproWebhook(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const event = String(payload.event || payload.type || '');
   if (!KNJ_WEBHOOK_EVENTS.includes(event)) return null;
+  // Appointment events are not messages: registerKnjproWebhook routes
+  // them to the agenda upsert (server/agenda-sync.js) before this.
+  if (KNJ_APPOINTMENT_EVENTS.includes(event)) return null;
   const instanceId = String(payload.instance_id ?? payload.instanceId ?? '');
   if (!NUM.test(instanceId)) return null;
   const m = payload.message && typeof payload.message === 'object' && !Array.isArray(payload.message)

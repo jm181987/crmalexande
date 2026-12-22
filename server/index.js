@@ -1,7 +1,7 @@
 import {registerDashboardPdf} from './dashboard-pdf.js';
 import {registerBuilderbot,registerBuilderbotWebhook} from './builderbot.js';
 import {registerKnjproAdmin} from './knjpro-admin.js';
-import {registerKnjproWebhook,registerKnjproSend} from './knjpro-messaging.js';
+import {registerKnjproWebhook,registerKnjproSend,syncCrmAppointmentToKnj} from './knjpro-messaging.js';
 import {registerSendgridSettings} from './sendgrid-settings.js';
 import {registerTelegramSettings,notifyTelegram,notifyAccess,requestMeta} from './telegram-settings.js';
 import {registerEmailImageRoutes} from './email-images.js';
@@ -1038,13 +1038,17 @@ app.post('/api/appointments',auth,asyncRoute(async(req,res)=>{
   const eligible=await query("SELECT 1 FROM contacts c WHERE c.company_id=$1 AND c.id=$2 AND c.phone ~ '^[+]?[0-9]{8,15}$' AND NOT EXISTS (SELECT 1 FROM crm_contact_consents co WHERE co.company_id=c.company_id AND co.contact_id=c.id AND co.channel='whatsapp' AND co.opted_in=false)",[req.user.company_id,contact_id]);
   if(!eligible.rowCount)return res.status(400).json({error:'Contact requires valid WhatsApp number and must not be opted out'});
  }
- const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND status='scheduled' AND start_at<$4 AND end_at>$3 LIMIT 1",[req.user.company_id,req.user.id,start_at,end_at]);
+ // 'pending' (cita del bot KNJ sin confirmar) también bloquea: sin doble reserva.
+ const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND status IN ('scheduled','pending') AND start_at<$4 AND end_at>$3 LIMIT 1",[req.user.company_id,req.user.id,start_at,end_at]);
  if(conflict.rowCount)return res.status(409).json({error:'Time conflict'});
  const result=await query('INSERT INTO appointments(company_id,contact_id,owner_id,title,start_at,end_at) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[req.user.company_id,contact_id||null,req.user.id,title.trim(),start_at,end_at]);
  const remindersEngine=appointmentRemindersEngineStatus();
  if(internal_reminders!==false&&remindersEngine.enabled)await queueInternalAppointmentReminders(result.rows[0]);
  if(whatsapp_reminders)await queueAppointmentReminders(result.rows[0]);
- res.status(201).json({...result.rows[0],reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
+ // Agenda sync CRM->KNJ (source='knj' no se empuja: anti-loop). Un fallo
+ // no pierde la cita: sync:'failed' visible en la respuesta y en el log.
+ const agendaSync=await syncCrmAppointmentToKnj(req.user.company_id,result.rows[0]);
+ res.status(201).json({...result.rows[0],...(agendaSync.sync!=='skipped'?{sync:agendaSync.sync}:{}),reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
 }));
 app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
  const {title,contact_id,start_at,end_at,whatsapp_reminders=false,internal_reminders=true}=req.body;
@@ -1058,7 +1062,7 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
   const eligible=await query("SELECT 1 FROM contacts c WHERE c.company_id=$1 AND c.id=$2 AND c.phone ~ '^[+]?[0-9]{8,15}$' AND NOT EXISTS (SELECT 1 FROM crm_contact_consents co WHERE co.company_id=c.company_id AND co.contact_id=c.id AND co.channel='whatsapp' AND co.opted_in=false)",[req.user.company_id,contact_id]);
   if(!eligible.rowCount)return res.status(400).json({error:'Contact requires valid WhatsApp number and must not be opted out'});
  }
- const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND id<>$3 AND status='scheduled' AND start_at<$5 AND end_at>$4 LIMIT 1",[req.user.company_id,existing.rows[0].owner_id,req.params.id,start_at,end_at]);
+ const conflict=await query("SELECT id FROM appointments WHERE company_id=$1 AND owner_id=$2 AND id<>$3 AND status IN ('scheduled','pending') AND start_at<$5 AND end_at>$4 LIMIT 1",[req.user.company_id,existing.rows[0].owner_id,req.params.id,start_at,end_at]);
  if(conflict.rowCount)return res.status(409).json({error:'Time conflict'});
  const updated=await query('UPDATE appointments SET title=$3,contact_id=$4,start_at=$5,end_at=$6 WHERE company_id=$1 AND id=$2 RETURNING *',[req.user.company_id,req.params.id,title.trim(),contact_id||null,start_at,end_at]);
  for(const t of ['crm_appointment_reminders','crm_internal_appointment_reminders']){try{await query('DELETE FROM public.'+t+" WHERE company_id=$1 AND appointment_id=$2 AND status IN ('pending','failed','skipped')",[req.user.company_id,req.params.id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}}
@@ -1067,14 +1071,17 @@ app.put('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
   if(internal_reminders!==false)await queueInternalAppointmentReminders(updated.rows[0]);
   if(whatsapp_reminders)await queueAppointmentReminders(updated.rows[0]);
  }
- res.json({...updated.rows[0],reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
+ const agendaSync=await syncCrmAppointmentToKnj(req.user.company_id,{...updated.rows[0],source:updated.rows[0].source??existing.rows[0].source});
+ res.json({...updated.rows[0],...(agendaSync.sync!=='skipped'?{sync:agendaSync.sync}:{}),reminders_engine:remindersEngine,...(internal_reminders!==false&&!remindersEngine.enabled?{reminders_warning:'internal_reminders_engine_disabled'}:{})});
 }));
 app.delete('/api/appointments/:id',auth,asyncRoute(async(req,res)=>{
- const existing=await query('SELECT id FROM appointments WHERE company_id=$1 AND id=$2'+ownerSql(req.user,'owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);
+ const existing=await query('SELECT a.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS owner_name FROM appointments a LEFT JOIN contacts c ON c.id=a.contact_id AND c.company_id=a.company_id LEFT JOIN users u ON u.id=a.owner_id AND u.company_id=a.company_id WHERE a.company_id=$1 AND a.id=$2'+ownerSql(req.user,'a.owner_id',3),[req.user.company_id,req.params.id,...(agent(req.user)?[req.user.id]:[])]);
  if(!existing.rowCount)return res.status(404).json({error:'Appointment not found'});
  for(const t of ['crm_appointment_reminders','crm_internal_appointment_reminders']){try{await query('DELETE FROM public.'+t+' WHERE company_id=$1 AND appointment_id=$2',[req.user.company_id,req.params.id])}catch(e){if(e?.code!=='42P01'&&e?.code!=='42703')throw e}}
  await query('DELETE FROM appointments WHERE company_id=$1 AND id=$2',[req.user.company_id,req.params.id]);
- res.json({ok:true});
+ // Agenda sync: borrar en el CRM cancela en KNJ (salvo source='knj').
+ const agendaSync=await syncCrmAppointmentToKnj(req.user.company_id,existing.rows[0],{cancelled:true});
+ res.json({ok:true,...(agendaSync.sync!=='skipped'?{sync:agendaSync.sync}:{})});
 }));
 registerBranding(app,auth,owner);
 registerEvolutionInstances(app,auth);

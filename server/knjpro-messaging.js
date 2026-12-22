@@ -9,6 +9,8 @@ import {
   shouldUpdateKnjproContactName, normalizeKnjproHistoryConversation,
   normalizeKnjproHistoryMessage, knjproInstanceState
 } from './knjpro.js';
+import {isKnjAppointmentEvent, mapKnjAppointment, shouldPush,
+  buildKnjAppointmentPayload} from './agenda-sync.js';
 export {verifyKnjproSignature, normalizeKnjproWebhook};
 
 // KNJ BOT CLOUD as an optional WhatsApp messaging provider.
@@ -760,6 +762,91 @@ export async function syncKnjproConversation(companyId, phone, deps = {}) {
   }
 }
 
+// --- Agenda sync (CRM Zarko <-> KNJ, sin doble reserva) ---------------------
+// Schema: scripts/agenda-sync-knj.sql (Jorge lo corre manual en la base
+// del CRM Zarko antes/junto al deploy). Anti-loop: las citas que entran
+// por webhook quedan source='knj' y nunca se empujan de vuelta; solo se
+// empuja lo creado/editado/borrado en el CRM (source != 'knj').
+
+// KNJ -> CRM: upsert idempotente por (company_id, source, external_id).
+// owner_id solo por match exacto de nombre con un usuario activo de la
+// misma empresa (ambiguo o sin match -> null); contact_id por teléfono
+// de la misma empresa si ya existe (nunca crea contactos duplicados).
+export async function storeKnjAppointment(companyId, payload, queryFn = query) {
+  const mapped = mapKnjAppointment(payload);
+  if (!mapped) return {synced: false};
+  let ownerId = null;
+  if (mapped.person) {
+    const users = await queryFn(
+      'SELECT id FROM users WHERE company_id=$1 AND is_active=true AND name=$2 LIMIT 2',
+      [companyId, mapped.person]);
+    if (users.rowCount === 1) ownerId = users.rows[0].id;
+  }
+  let contactId = null;
+  const variants = knjproPhoneVariants(mapped.phone);
+  if (variants.length) {
+    const contacts = await queryFn(
+      `SELECT id FROM contacts WHERE company_id=$1
+        AND regexp_replace(coalesce(phone,''),'[^0-9]','','g')=ANY($2::text[])
+       ORDER BY created_at LIMIT 1`,
+      [companyId, variants]);
+    if (contacts.rowCount) contactId = contacts.rows[0].id;
+  }
+  const r = await queryFn(
+    `INSERT INTO appointments(company_id,contact_id,owner_id,title,start_at,end_at,status,source,external_id,updated_at)
+     VALUES($1,$2,$3,$4,$5,$6,$7,'knj',$8,now())
+     ON CONFLICT (company_id,source,external_id) WHERE external_id IS NOT NULL
+     DO UPDATE SET contact_id=COALESCE(EXCLUDED.contact_id,appointments.contact_id),
+       owner_id=COALESCE(EXCLUDED.owner_id,appointments.owner_id),
+       title=EXCLUDED.title,start_at=EXCLUDED.start_at,end_at=EXCLUDED.end_at,
+       status=EXCLUDED.status,updated_at=now()
+     RETURNING id`,
+    [companyId, contactId, ownerId, mapped.title, mapped.start_at,
+     mapped.end_at, mapped.status, mapped.external_id]);
+  return {synced: true, id: r.rows[0]?.id || null, status: mapped.status};
+}
+
+// CRM -> KNJ: push de una cita del CRM (crear/editar; borrar = cancelled).
+// Nunca lanza: la cita del CRM ya quedó guardada, un fallo de push se
+// registra en log y se reporta como sync:'failed' en la respuesta API.
+// Sin config KNJ (o cita source='knj') es sync:'skipped', sin ruido.
+export async function syncCrmAppointmentToKnj(companyId, appointment,
+  {cancelled = false, queryFn = query, cfg = null, client = null} = {}) {
+  try {
+    if (!shouldPush(appointment)) return {sync: 'skipped'};
+    const config = cfg || await knjproCompanyConfig(companyId);
+    if (!knjproMessagingReady(config) || !shouldPush(appointment, config)) {
+      return {sync: 'skipped'};
+    }
+    let row = appointment;
+    if ((row.contact_name === undefined || row.owner_name === undefined) && row.id) {
+      const joined = await queryFn(
+        `SELECT a.*,c.name AS contact_name,c.phone AS contact_phone,u.name AS owner_name
+         FROM appointments a
+         LEFT JOIN contacts c ON c.id=a.contact_id AND c.company_id=a.company_id
+         LEFT JOIN users u ON u.id=a.owner_id AND u.company_id=a.company_id
+         WHERE a.company_id=$1 AND a.id=$2`, [companyId, row.id]);
+      if (joined.rowCount) row = {...joined.rows[0], ...row,
+        contact_name: joined.rows[0].contact_name,
+        contact_phone: joined.rows[0].contact_phone,
+        owner_name: joined.rows[0].owner_name};
+      if (!shouldPush(row)) return {sync: 'skipped'};
+    }
+    const body = buildKnjAppointmentPayload(row, {cancelled});
+    const knj = client || createKnjproClient({token: config.token});
+    const target = config.bot_id || config.instance_id;
+    if (cancelled) await knj.deleteAppointment(target, row.id, body);
+    else await knj.syncAppointment(target, row.id, body);
+    return {sync: 'synced'};
+  } catch (e) {
+    console.error('[agenda-sync] push CRM->KNJ falló; la cita quedó guardada en el CRM',
+      {company_id: companyId, appointment_id: appointment?.id || null,
+       cancelled, status: e?.status || null, code: e?.knjCode || e?.code || null,
+       message: String(e?.message || e).slice(0, 160)});
+    return {sync: 'failed'};
+  }
+}
+
 // --- Inbound webhook ---------------------------------------------------------
 
 // Resolve the owning company for a KNJ instance. Fail closed if the same
@@ -809,6 +896,12 @@ export function registerKnjproWebhook(app) {
       }
       if (payload.company_id !== undefined && payload.company_id !== null && cfg.knj_company_id &&
           String(payload.company_id) !== String(cfg.knj_company_id)) return res.sendStatus(401);
+      // Agenda sync: cita del bot -> calendario CRM (source='knj', sin
+      // push de vuelta). Tras HMAC + tenant, igual que los mensajes.
+      if (isKnjAppointmentEvent(payload?.event || payload?.type)) {
+        const result = await storeKnjAppointment(cfg.company_id, payload);
+        return res.status(200).json({received: true, synced: result.synced});
+      }
       const event = normalizeKnjproWebhook(payload);
       if (!event) return res.status(202).json({received: true, synced: false});
       if (event.event === 'message.status') {
