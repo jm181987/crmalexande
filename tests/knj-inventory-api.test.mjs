@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 // db.js creates a pg Pool at import; the handlers under test receive a
 // fake query, so no database is touched.
 process.env.DATABASE_URL ||= 'postgres://fake:fake@localhost:5432/fake';
-const {createKnjInventoryHandler, createKnjKeyAdminHandlers, ensureKnjKeySchema, hashKnjKey, resetKnjSchemaForTests} =
+const {createKnjInventoryHandler, createKnjKeyAdminHandlers, ensureKnjKeySchema, hashKnjKey, registerKnjInventoryApi, resetKnjSchemaForTests} =
   await import('../server/knj-inventory-api.js');
 
 const ENV_KEY = 'clave-de-prueba-larga-123456';
@@ -264,7 +264,7 @@ test('flujo completo 2026-12-29: generar verifica sin tenant y la clave exacta e
   const cut = mockRes();
   await publicHandler(db)(req({'x-api-key': res.body.key.slice(0, 40)}), cut);
   assert.equal(cut.statusCode, 401);
-  assert.equal(cut.body.reason, 'not_found');
+  assert.equal(cut.body.reason, 'clave_no_encontrada');
   assert.equal(cut.body.provided_length, 40);
   assert.equal(cut.body.provided_format_ok, false);
   assert.notEqual(cut.body.provided_fingerprint, res.body.fingerprint);
@@ -285,4 +285,60 @@ test('si la clave guardada no se ve sin tenant, generar falla exacto y no entreg
   assert.equal(res.body.code, 'KNJ_KEY_VERIFY_FAILED');
   assert.equal(res.body.key, undefined);
   assert.match(res.body.fingerprint, /^[a-f0-9]{6}$/);
+});
+
+// Regresión 2026-12-29 (huella 477b14): la clave era correcta y coincidia
+// en CRM y KNJ, pero el endpoint respondia 401 y nunca registraba uso.
+// Causa: registerKnjInventoryApi corria DESPUES de registerModuleRoutes /
+// registerAiReceptionRoutes, routers montados en /api con r.use(auth):
+// auth responde SESSION_REQUIRED a todo /api sin cookie, coincida o no
+// una ruta del router, y el endpoint publico nunca se alcanzaba. Los
+// tests del handler aislado no lo veian; este ejercita el ruteo real.
+test('ruteo real: endpoint KNJ registrado antes que routers /api con auth', async () => {
+  const express = (await import('express')).default;
+  const {Router} = await import('express');
+  const {readFileSync} = await import('node:fs');
+  // El orden en index.js es el contrato: KNJ antes que los routers con auth.
+  const index = readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
+  const knjAt = index.indexOf('registerKnjInventoryApi(app');
+  assert.ok(knjAt > 0);
+  for (const other of ['registerModuleRoutes(app', 'registerAiReceptionRoutes(app', 'registerInventoryRoutes(app'])
+    assert.ok(knjAt < index.indexOf(other), `registerKnjInventoryApi debe ir antes que ${other}`);
+  assert.equal(index.split('registerKnjInventoryApi(app').length - 1, 1);
+  // Flujo completo por HTTP: generar -> endpoint con la clave -> 200 y uso.
+  const db = fakeDb();
+  const key = await generateKey(db);
+  const auth = (req, res) => res.status(401).json({error: 'Session required', code: 'SESSION_REQUIRED'});
+  const app = express();
+  registerKnjInventoryApi(app, {auth, query: db.query, env: {}, ensureSchema: ensureOk,
+    runWithTenant: async (companyId, run) => run()});
+  const modules = Router(); modules.use(auth);
+  modules.get('/reports', (req, res) => res.json([]));
+  app.use('/api', modules);
+  const srv = app.listen(0);
+  try {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const ok = await fetch(base + '/api/knj/inventory', {headers: {'X-Api-Key': key}});
+    assert.equal(ok.status, 200);
+    assert.ok(db.keys[0].last_used_at, 'last_used_at se registra al aceptar');
+    const sinClave = await fetch(base + '/api/knj/inventory');
+    assert.equal(sinClave.status, 401);
+    assert.equal((await sinClave.json()).reason, 'sin_clave');
+    const mala = await fetch(base + '/api/knj/inventory',
+      {headers: {'X-Api-Key': 'knj_' + 'a'.repeat(43)}});
+    assert.equal(mala.status, 401);
+    const malaBody = await mala.json();
+    assert.equal(malaBody.reason, 'clave_no_encontrada');
+    assert.match(malaBody.provided_fingerprint, /^[a-f0-9]{6}$/);
+    // Revocada: motivo propio, sin caer al fallback env.
+    const rev = mockRes();
+    await admin(db).revoke(asUser('owner'), rev);
+    const revocada = await fetch(base + '/api/knj/inventory', {headers: {'X-Api-Key': key}});
+    assert.equal(revocada.status, 401);
+    assert.equal((await revocada.json()).reason, 'revocada');
+    // El resto de /api sigue protegido por sesion.
+    const protegido = await fetch(base + '/api/reports');
+    assert.equal(protegido.status, 401);
+    assert.equal((await protegido.json()).code, 'SESSION_REQUIRED');
+  } finally { srv.close(); }
 });

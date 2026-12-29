@@ -112,7 +112,7 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
   const provided=String(req.headers?.['x-api-key']||'');
   if(!provided){
    return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
-    provided_length:0,provided_fingerprint:null});
+    reason:'sin_clave',provided_length:0,provided_fingerprint:null});
   }
   const providedDiag={provided_length:provided.length,
    provided_fingerprint:keyFingerprint(provided),
@@ -130,7 +130,7 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
     const row=found.rows[0];
     if(row?.revoked_at){
      return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
-      reason:'revoked',...providedDiag});
+      reason:'revocada',...providedDiag});
     }
     if(row){companyId=row.company_id;keyId=row.id;}
    }else dbFailed=true;
@@ -144,7 +144,7 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
     return res.status(503).json({error:'KNJ inventory API not configured',code:'KNJ_INVENTORY_NOT_CONFIGURED'});
    }
    return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
-    reason:'not_found',...providedDiag});
+    reason:'clave_no_encontrada',...providedDiag});
   }
   if(keyId){
    // Best-effort usage stamp; never block or fail the read on it.
