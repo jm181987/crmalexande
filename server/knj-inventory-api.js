@@ -4,7 +4,7 @@
 // Header: X-Api-Key: <clave>
 //
 // Preferred key: generated from the CRM panel (Stock -> Conexión KNJ) by an
-// owner/manager of the company. Only its sha256 hash is stored, in
+// owner (admin) of the company. Only its sha256 hash is stored, in
 // crm_knj_inventory_api_keys, created automatically on first use (no manual
 // SQL, no env vars). The key's row fixes the company: it can only ever read
 // that company's available inventory, never another tenant's.
@@ -178,14 +178,14 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
  };
 }
 
-// Panel endpoints (authenticated). Only owner/manager of the company may
+// Panel endpoints (authenticated). Only the owner (admin) of the company may
 // see status, generate/regenerate or revoke; the company always comes from
 // the session, never from the request body. The plain key is returned once,
 // in the generate response, and is never stored or shown again.
 export function createKnjKeyAdminHandlers({query=dbQuery,ensureSchema=null,newKey=generateKnjKey,newId=randomUUID}={}){
  const ensure=ensureSchema||(()=>ensureKnjKeySchema(query));
  const guard=(req,res)=>{
-  if(!['owner','manager'].includes(req.user?.role)||!req.user?.company_id){
+  if(req.user?.role!=='owner'||!req.user?.company_id){
    res.status(403).json({error:'Solo un administrador de la empresa puede gestionar la clave para KNJ',code:'KNJ_KEY_FORBIDDEN'});
    return false;
   }
