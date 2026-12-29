@@ -155,7 +155,7 @@ test('regenerar invalida la anterior; revocar deja 401 sin filtrar datos', async
   assert.equal(newRes.statusCode, 200);
 
   const revokeRes = mockRes();
-  await admin(db).revoke(asUser('manager'), revokeRes);
+  await admin(db).revoke(asUser('owner'), revokeRes);
   assert.deepEqual(revokeRes.body, {ok: true, revoked: true});
   const afterRes = mockRes();
   await publicHandler(db)(req({'x-api-key': second}), afterRes);
@@ -166,17 +166,23 @@ test('regenerar invalida la anterior; revocar deja 401 sin filtrar datos', async
   assert.equal(statusRes.body.configured, false);
 });
 
-test('no-admin (agent) no puede generar, ver estado ni revocar', async () => {
+test('solo owner (admin) gestiona la clave: manager y agent reciben 403', async () => {
   const db = fakeDb();
-  for (const action of ['generate', 'status', 'revoke']) {
-    const res = mockRes();
-    await admin(db)[action](asUser('agent'), res);
-    assert.equal(res.statusCode, 403, action);
+  for (const role of ['manager', 'agent']) {
+    for (const action of ['generate', 'status', 'revoke']) {
+      const res = mockRes();
+      await admin(db)[action](asUser(role), res);
+      assert.equal(res.statusCode, 403, `${role} ${action}`);
+      assert.equal(res.body.code, 'KNJ_KEY_FORBIDDEN');
+    }
   }
   assert.equal(db.keys.length, 0);
-  // manager sí puede
-  await generateKey(db, 'manager');
+  // owner sí puede generar, ver estado y revocar
+  await generateKey(db, 'owner');
   assert.equal(db.keys.length, 1);
+  const st = mockRes();
+  await admin(db).status(asUser('owner'), st);
+  assert.equal(st.body.configured, true);
 });
 
 test('respaldo env sigue andando sin clave de base', async () => {
@@ -336,6 +342,11 @@ test('ruteo real: endpoint KNJ registrado antes que routers /api con auth', asyn
     const revocada = await fetch(base + '/api/knj/inventory', {headers: {'X-Api-Key': key}});
     assert.equal(revocada.status, 401);
     assert.equal((await revocada.json()).reason, 'revocada');
+    // Sin sesion, la API de clave del panel responde 401 (auth por ruta).
+    for (const method of ['GET', 'POST', 'DELETE']) {
+      const sinSesion = await fetch(base + '/api/inventory/knj-key', {method});
+      assert.equal(sinSesion.status, 401, method);
+    }
     // El resto de /api sigue protegido por sesion.
     const protegido = await fetch(base + '/api/reports');
     assert.equal(protegido.status, 401);
