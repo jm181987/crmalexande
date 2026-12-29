@@ -20,6 +20,16 @@ const MAX_ROWS=50;
 const escapeLike=value=>value.replace(/[\\%_]/g,ch=>'\\'+ch);
 export const hashKnjKey=key=>createHash('sha256').update(String(key)).digest('hex');
 export const generateKnjKey=()=>'knj_'+randomBytes(32).toString('base64url');
+// Panel keys are always exactly 47 chars: 'knj_' + 43 base64url chars.
+// A shorter/longer value at the endpoint means the copy/paste was cut,
+// which is the live 401 of 2026-12-29: the key input was narrow, the
+// clipboard API can be unavailable (non-secure origin), a manual drag
+// copy missed characters, and KNJ hid the paste in a password field.
+export const KNJ_KEY_PATTERN=/^knj_[A-Za-z0-9_-]{43}$/;
+// Safe diagnostic fingerprint: last 6 hex chars of the sha256 hash.
+// Shown in the CRM panel and in KNJ so both sides can be compared
+// without ever exposing the key itself.
+export const keyFingerprint=key=>hashKnjKey(key).slice(-6);
 const keyMatches=(provided,expected)=>{
  if(!provided||!expected)return false;
  // Hash both sides so timingSafeEqual always compares equal lengths.
@@ -101,8 +111,12 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
   res.set('Cache-Control','no-store');
   const provided=String(req.headers?.['x-api-key']||'');
   if(!provided){
-   return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED'});
+   return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
+    provided_length:0,provided_fingerprint:null});
   }
+  const providedDiag={provided_length:provided.length,
+   provided_fingerprint:keyFingerprint(provided),
+   provided_format_ok:KNJ_KEY_PATTERN.test(provided)};
   const envKey=String(env.KNJ_INVENTORY_API_KEY||'');
   const envCompanyId=String(env.KNJ_INVENTORY_COMPANY_ID||'').trim();
   const envConfigured=envKey.length>=16&&Boolean(envCompanyId);
@@ -115,7 +129,8 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
      [hashKnjKey(provided)]);
     const row=found.rows[0];
     if(row?.revoked_at){
-     return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED'});
+     return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
+      reason:'revoked',...providedDiag});
     }
     if(row){companyId=row.company_id;keyId=row.id;}
    }else dbFailed=true;
@@ -128,7 +143,8 @@ export function createKnjInventoryHandler({query=dbQuery,env=process.env,runWith
    if(dbFailed&&!envConfigured){
     return res.status(503).json({error:'KNJ inventory API not configured',code:'KNJ_INVENTORY_NOT_CONFIGURED'});
    }
-   return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED'});
+   return res.status(401).json({error:'Invalid API key',code:'KNJ_INVENTORY_UNAUTHORIZED',
+    reason:'not_found',...providedDiag});
   }
   if(keyId){
    // Best-effort usage stamp; never block or fail the read on it.
@@ -197,10 +213,12 @@ export function createKnjKeyAdminHandlers({query=dbQuery,ensureSchema=null,newKe
    res.set('Cache-Control','no-store');
    if(!guard(req,res)||!await ready(res))return;
    const found=await query(
-    `SELECT created_at,last_used_at FROM public.crm_knj_inventory_api_keys
+    `SELECT key_hash,created_at,last_used_at FROM public.crm_knj_inventory_api_keys
       WHERE company_id=$1 AND revoked_at IS NULL`,[req.user.company_id]);
    const row=found.rows[0];
-   return res.json({configured:Boolean(row),created_at:row?.created_at||null,last_used_at:row?.last_used_at||null});
+   return res.json({configured:Boolean(row),created_at:row?.created_at||null,
+    last_used_at:row?.last_used_at||null,company_id:req.user.company_id,
+    fingerprint:row?.key_hash?String(row.key_hash).slice(-6):null});
   },
   generate:async(req,res)=>{
    res.set('Cache-Control','no-store');
@@ -215,7 +233,30 @@ export function createKnjKeyAdminHandlers({query=dbQuery,ensureSchema=null,newKe
      INSERT INTO public.crm_knj_inventory_api_keys (id,company_id,key_hash,created_by)
      VALUES ($2,$1,$3,$4) RETURNING created_at`,
     [req.user.company_id,newId(),hashKnjKey(key),req.user.id||null]);
-   return res.status(201).json({key,created_at:inserted.rows[0]?.created_at||null});
+   // Self-verify exactly like the public endpoint will: hash lookup with
+   // NO tenant context. If the row is not visible that way (RLS, partial
+   // table, another database), fail here with the exact cause instead of
+   // handing over a key that only ever answers 401 in KNJ.
+   let verified=false;
+   try{
+    const check=await tenantContext.run({},()=>query(
+     'SELECT company_id,revoked_at FROM public.crm_knj_inventory_api_keys WHERE key_hash=$1',
+     [hashKnjKey(key)]));
+    const row=check.rows[0];
+    verified=Boolean(row&&!row.revoked_at&&
+     String(row.company_id)===String(req.user.company_id));
+   }catch{verified=false;}
+   if(!verified){
+    return res.status(500).json({
+     error:'La clave se guardó pero no se pudo verificar como la verá KNJ; '+
+      'no la uses, regenerala. Si se repite, la tabla de claves no es '+
+      'visible sin contexto de empresa (RLS o base distinta).',
+     code:'KNJ_KEY_VERIFY_FAILED',fingerprint:keyFingerprint(key),
+     company_id:req.user.company_id});
+   }
+   return res.status(201).json({key,created_at:inserted.rows[0]?.created_at||null,
+    fingerprint:keyFingerprint(key),key_length:key.length,
+    company_id:req.user.company_id,verified:true});
   },
   revoke:async(req,res)=>{
    res.set('Cache-Control','no-store');

@@ -35,7 +35,7 @@ function fakeDb() {
     }
     if (/FROM public\.crm_knj_inventory_api_keys\s+WHERE company_id=\$1 AND revoked_at IS NULL/.test(sql)) {
       const row = keys.find(k => k.company_id === args[0] && !k.revoked_at);
-      return {rows: row ? [{created_at: row.created_at, last_used_at: row.last_used_at}] : [],
+      return {rows: row ? [{key_hash: row.key_hash, created_at: row.created_at, last_used_at: row.last_used_at}] : [],
               rowCount: row ? 1 : 0};
     }
     if (/WITH revoked AS/.test(sql)) {
@@ -239,4 +239,50 @@ test('si ni así puede crear, el panel muestra causa exacta y SQL de una vez', a
   assert.equal(res.statusCode, 503);
   assert.match(res.body.detail, /42501: permission denied for schema public/);
   assert.match(res.body.hint, /CREATE TABLE public\.crm_knj_inventory_api_keys/);
+});
+
+test('flujo completo 2026-12-29: generar verifica sin tenant y la clave exacta entra; truncada da huella', async () => {
+  const db = fakeDb();
+  const res = mockRes();
+  await admin(db).generate(asUser('owner'), res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.body.verified, true);
+  assert.equal(res.body.key_length, 47);
+  assert.match(res.body.key, /^knj_[A-Za-z0-9_-]{43}$/);
+  assert.equal(res.body.fingerprint, hashKnjKey(res.body.key).slice(-6));
+  assert.equal(res.body.company_id, COMPANY);
+  // status expone la misma huella, nunca la clave ni el hash completo
+  const st = mockRes();
+  await admin(db).status(asUser('owner'), st);
+  assert.equal(st.body.fingerprint, res.body.fingerprint);
+  assert.ok(!JSON.stringify(st.body).includes(res.body.key));
+  // endpoint con la clave exacta copiada: 200
+  const ok = mockRes();
+  await publicHandler(db)(req({'x-api-key': res.body.key}), ok);
+  assert.equal(ok.statusCode, 200);
+  // copia truncada (el 401 en vivo): 401 con diagnóstico seguro
+  const cut = mockRes();
+  await publicHandler(db)(req({'x-api-key': res.body.key.slice(0, 40)}), cut);
+  assert.equal(cut.statusCode, 401);
+  assert.equal(cut.body.reason, 'not_found');
+  assert.equal(cut.body.provided_length, 40);
+  assert.equal(cut.body.provided_format_ok, false);
+  assert.notEqual(cut.body.provided_fingerprint, res.body.fingerprint);
+});
+
+test('si la clave guardada no se ve sin tenant, generar falla exacto y no entrega clave muerta', async () => {
+  const db = fakeDb();
+  // Simula RLS/base distinta: el lookup por hash no devuelve la fila.
+  const blindQuery = async (sql, args = []) => {
+    if (/FROM public\.crm_knj_inventory_api_keys WHERE key_hash=\$1/.test(sql))
+      return {rows: [], rowCount: 0};
+    return db.query(sql, args);
+  };
+  const res = mockRes();
+  await createKnjKeyAdminHandlers({query: blindQuery, ensureSchema: ensureOk})
+    .generate(asUser('owner'), res);
+  assert.equal(res.statusCode, 500);
+  assert.equal(res.body.code, 'KNJ_KEY_VERIFY_FAILED');
+  assert.equal(res.body.key, undefined);
+  assert.match(res.body.fingerprint, /^[a-f0-9]{6}$/);
 });
