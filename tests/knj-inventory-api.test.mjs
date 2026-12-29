@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 // db.js creates a pg Pool at import; the handlers under test receive a
 // fake query, so no database is touched.
 process.env.DATABASE_URL ||= 'postgres://fake:fake@localhost:5432/fake';
-const {createKnjInventoryHandler, createKnjKeyAdminHandlers, ensureKnjKeySchema, hashKnjKey} =
+const {createKnjInventoryHandler, createKnjKeyAdminHandlers, ensureKnjKeySchema, hashKnjKey, resetKnjSchemaForTests} =
   await import('../server/knj-inventory-api.js');
 
 const ENV_KEY = 'clave-de-prueba-larga-123456';
@@ -91,15 +91,17 @@ async function generateKey(db, role = 'owner', company = COMPANY) {
 }
 
 test('ensure crea la tabla sola: hash, empresa, revocada, última usada, una activa', async () => {
+  resetKnjSchemaForTests();
   const ddl = [];
   const ok = await ensureKnjKeySchema(async sql => { ddl.push(sql); return {rows: [], rowCount: 0}; });
   assert.equal(ok, true);
   assert.match(ddl[0], /CREATE TABLE IF NOT EXISTS public\.crm_knj_inventory_api_keys/);
-  assert.match(ddl[0], /company_id uuid NOT NULL REFERENCES public\.companies/);
+  assert.match(ddl[0], /company_id uuid NOT NULL/);
+  assert.doesNotMatch(ddl[0], /REFERENCES/);
   assert.match(ddl[0], /key_hash text NOT NULL UNIQUE/);
   assert.match(ddl[0], /revoked_at timestamptz/);
   assert.match(ddl[0], /last_used_at timestamptz/);
-  assert.match(ddl[1], /CREATE UNIQUE INDEX IF NOT EXISTS .* WHERE revoked_at IS NULL/s);
+  assert.match(ddl.join('\n'), /CREATE UNIQUE INDEX IF NOT EXISTS .* WHERE revoked_at IS NULL/s);
 });
 
 test('generar guarda solo el hash, nunca la clave; estado no la filtra', async () => {
@@ -212,4 +214,29 @@ test('tabla no disponible y sin env: 503; con env, el respaldo responde igual', 
   await handler({KNJ_INVENTORY_API_KEY: ENV_KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY})(
     req({'x-api-key': ENV_KEY}), res2);
   assert.equal(res2.statusCode, 200);
+});
+
+test('regresión 2026-12-29: la tabla se crea sin FK (rol sin REFERENCES)', async () => {
+  resetKnjSchemaForTests();
+  const sqls = [];
+  const ok = await ensureKnjKeySchema(async sql => { sqls.push(sql); return {rows: [], rowCount: 0}; });
+  assert.equal(ok, true);
+  const ddl = sqls.join('\n');
+  assert.match(ddl, /CREATE TABLE IF NOT EXISTS public\.crm_knj_inventory_api_keys/);
+  assert.doesNotMatch(ddl, /REFERENCES/);
+});
+
+test('si ni así puede crear, el panel muestra causa exacta y SQL de una vez', async () => {
+  resetKnjSchemaForTests();
+  const denied = Object.assign(new Error('permission denied for schema public'), {code: '42501'});
+  const admin = createKnjKeyAdminHandlers({
+    query: async () => { throw denied; },
+    ensureSchema: () => ensureKnjKeySchema(async () => { throw denied; }),
+  });
+  const res = mockRes();
+  await admin.generate(
+    {headers: {}, user: {id: OWNER, company_id: COMPANY, role: 'owner'}}, res);
+  assert.equal(res.statusCode, 503);
+  assert.match(res.body.detail, /42501: permission denied for schema public/);
+  assert.match(res.body.hint, /CREATE TABLE public\.crm_knj_inventory_api_keys/);
 });

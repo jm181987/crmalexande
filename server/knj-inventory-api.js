@@ -39,7 +39,18 @@ const absoluteImage=(value,origin)=>{
 // one-minute backoff after a failure so a broken DB is not hammered. No RLS
 // is enabled on this table on purpose: the public lookup by hash must run
 // before any tenant is known; every other query filters by company_id.
-let schemaReady=null,schemaRetryAt=0;
+//
+// No FOREIGN KEYs on purpose (live bug 2026-12-29, «No se pudo preparar la
+// tabla de claves KNJ»): creating an FK requires the REFERENCES privilege
+// on public.companies/public.users, which the production app role does not
+// have (42501), even though it can CREATE in public and read/write every
+// CRM table. The older auto-created tables only survived because they had
+// been created by manual SQL first, so CREATE IF NOT EXISTS was a no-op.
+// company_id/created_by are plain uuids; integrity is enforced by the
+// handlers, which only ever write the session's own company.
+let schemaReady=null,schemaRetryAt=0,schemaError=null;
+export const lastKnjSchemaError=()=>schemaError;
+export const resetKnjSchemaForTests=()=>{schemaReady=null;schemaRetryAt=0;schemaError=null;};
 export function ensureKnjKeySchema(queryFn=dbQuery){
  if(schemaReady)return schemaReady;
  if(Date.now()<schemaRetryAt)return Promise.resolve(false);
@@ -47,19 +58,36 @@ export function ensureKnjKeySchema(queryFn=dbQuery){
   try{
    await queryFn(`CREATE TABLE IF NOT EXISTS public.crm_knj_inventory_api_keys (
      id uuid PRIMARY KEY,
-     company_id uuid NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
+     company_id uuid NOT NULL,
      key_hash text NOT NULL UNIQUE,
-     created_by uuid REFERENCES public.users(id) ON DELETE SET NULL,
+     created_by uuid,
      created_at timestamptz NOT NULL DEFAULT now(),
      revoked_at timestamptz,
      last_used_at timestamptz)`);
+   // Tolerate a partially-created table from an earlier attempt.
+   for(const column of ['company_id uuid','key_hash text','created_by uuid',
+     'created_at timestamptz NOT NULL DEFAULT now()','revoked_at timestamptz',
+     'last_used_at timestamptz']){
+    await queryFn(`ALTER TABLE public.crm_knj_inventory_api_keys
+      ADD COLUMN IF NOT EXISTS ${column}`);
+   }
    // One active key per company: regenerating revokes the previous one.
-   await queryFn(`CREATE UNIQUE INDEX IF NOT EXISTS crm_knj_inventory_api_keys_one_active
-     ON public.crm_knj_inventory_api_keys (company_id) WHERE revoked_at IS NULL`);
+   // Best-effort: the revoke-then-insert statement already enforces it, so
+   // a failed index (e.g. duplicate actives from a race) must not block
+   // key generation.
+   try{
+    await queryFn(`CREATE UNIQUE INDEX IF NOT EXISTS crm_knj_inventory_api_keys_one_active
+      ON public.crm_knj_inventory_api_keys (company_id) WHERE revoked_at IS NULL`);
+   }catch(indexError){
+    console.error('KNJ key index unavailable (continuing):',indexError?.code||'',indexError?.message||indexError);
+   }
+   schemaError=null;
    return true;
   }catch(error){
    schemaRetryAt=Date.now()+60000;
    schemaReady=null;
+   schemaError={code:error?.code||null,message:String(error?.message||error)};
+   console.error('KNJ key schema unavailable:',schemaError.code||'',schemaError.message);
    if(['42P01','42703','42501'].includes(error?.code))return false;
    throw error;
   }
@@ -149,7 +177,19 @@ export function createKnjKeyAdminHandlers({query=dbQuery,ensureSchema=null,newKe
  };
  const ready=async res=>{
   if(await ensure())return true;
-  res.status(503).json({error:'No se pudo preparar la tabla de claves KNJ',code:'KNJ_KEY_SCHEMA_UNAVAILABLE'});
+  const detail=lastKnjSchemaError();
+  res.status(503).json({
+   error:'No se pudo preparar la tabla de claves KNJ',
+   code:'KNJ_KEY_SCHEMA_UNAVAILABLE',
+   // Exact cause for the owner, no secrets: pg code + message, and the
+   // one-time SQL that fixes a role without CREATE on public.
+   detail:detail?`${detail.code||'error'}: ${detail.message}`:null,
+   hint:'Si el rol de la app no puede crear tablas, corré una vez en la base: '+
+    'CREATE TABLE public.crm_knj_inventory_api_keys (id uuid PRIMARY KEY, '+
+    'company_id uuid NOT NULL, key_hash text NOT NULL UNIQUE, created_by uuid, '+
+    'created_at timestamptz NOT NULL DEFAULT now(), revoked_at timestamptz, '+
+    'last_used_at timestamptz); y dale SELECT/INSERT/UPDATE al rol de la app.'
+  });
   return false;
  };
  return {
