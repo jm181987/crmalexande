@@ -11,23 +11,25 @@ Header: X-Api-Key: <clave>
 ```
 
 - Sin sesión JWT: se protege solo con `X-Api-Key`.
-- La empresa es fija por configuración: la clave solo puede leer el
-  inventario `available` de esa empresa, nunca otra.
+- La empresa sale de la clave: cada clave pertenece a una empresa y solo
+  puede leer el inventario `available` de esa empresa, nunca otra.
 - `q` busca por nombre o SKU. Máximo 50 filas (`limit` opcional, 1–50).
-- Sin configuración completa responde `503`; clave ausente o mala, `401`.
-  En ningún error devuelve datos.
+- Clave ausente, mala o revocada: `401`. En ningún error devuelve datos.
 
-## Qué cargar
+## Qué cargar (sin variables de entorno ni SQL)
 
-### 1. Vercel (proyecto del CRM Zarko) — variables de entorno
+### 1. CRM Zarko — generar la clave
 
-| Variable | Valor |
-| --- | --- |
-| `KNJ_INVENTORY_API_KEY` | Una clave larga generada por el dueño (mínimo 16 caracteres; recomendado 32+ aleatorios). Se carga solo en Vercel y en el panel de KNJ, nunca por chat. |
-| `KNJ_INVENTORY_COMPANY_ID` | El `id` de la empresa Zarko en la tabla `companies` del CRM. |
-| `KNJ_INVENTORY_PUBLIC_ORIGIN` | Opcional. Origen para imágenes relativas; por defecto `https://www.grupozarko.com.br`. |
+Entrar como administrador (owner/manager) de la empresa →
+**Stock → Conexión KNJ → «Generar clave para KNJ»**.
 
-Después de cargarlas, redesplegar el CRM en Vercel para que tomen efecto.
+- La clave se muestra **una sola vez**: copiarla en ese momento. En la
+  base se guarda solo su hash (sha256), en la tabla
+  `crm_knj_inventory_api_keys`, que el sistema crea solo al primer uso.
+- **Regenerar** crea una clave nueva e invalida la anterior de inmediato.
+- **Revocar** corta el acceso de KNJ hasta generar una clave nueva.
+- El panel muestra si hay clave activa, cuándo se creó y su último uso.
+  Un agente (rol `agent`) no ve la pestaña ni puede generar/revocar.
 
 ### 2. KNJ BOT CLOUD — Fuentes de datos
 
@@ -35,7 +37,7 @@ Empresa Zarko → nueva conexión **API REST**:
 
 - URL base: `https://www.grupozarko.com.br`
 - Ruta: `/api/knj/inventory?q={q}`
-- Autenticación: header `X-Api-Key` con la misma clave cargada en Vercel.
+- Autenticación: header `X-Api-Key` con la clave generada en el paso 1.
 - Mapeo: `producto`, `sku`, `precio`, `stock`, `moneda`, `imagen`
   (ya coinciden con los nombres por defecto).
 - Probar conexión (vista previa), asignar el bot **Mathias** y guardar.
@@ -46,3 +48,18 @@ Preguntarle a Mathias por un producto con stock conocido y por uno
 inexistente: debe responder precio/stock reales y no inventar el segundo.
 Si el inventario de la empresa está vacío, la IA dirá que lo verifica
 con el equipo.
+
+## Respaldo legacy (opcional)
+
+Las variables de entorno del flujo anterior siguen funcionando como
+respaldo si están cargadas en Vercel; no hacen falta si se usa la clave
+del panel:
+
+| Variable | Valor |
+| --- | --- |
+| `KNJ_INVENTORY_API_KEY` | Clave larga (mínimo 16 caracteres). |
+| `KNJ_INVENTORY_COMPANY_ID` | El `id` de la empresa en la tabla `companies`. |
+| `KNJ_INVENTORY_PUBLIC_ORIGIN` | Opcional. Origen para imágenes relativas; por defecto `https://www.grupozarko.com.br`. |
+
+Una clave del panel revocada responde `401` aunque el respaldo env esté
+cargado: revocar siempre corta esa clave.

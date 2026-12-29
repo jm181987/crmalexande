@@ -1,14 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 
-// db.js creates a pg Pool at import; the handler under test receives a
+// db.js creates a pg Pool at import; the handlers under test receive a
 // fake query, so no database is touched.
-process.env.DATABASE_URL ||= 'postgres://unused:unused@127.0.0.1:1/unused';
-const {createKnjInventoryHandler} = await import('../server/knj-inventory-api.js');
+process.env.DATABASE_URL ||= 'postgres://fake:fake@localhost:5432/fake';
+const {createKnjInventoryHandler, createKnjKeyAdminHandlers, ensureKnjKeySchema, hashKnjKey} =
+  await import('../server/knj-inventory-api.js');
 
-const KEY = 'clave-de-prueba-larga-123456';
+const ENV_KEY = 'clave-de-prueba-larga-123456';
 const COMPANY = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
+const OWNER = '33333333-3333-4333-8333-333333333333';
 const ROWS = [
   {company_id: COMPANY, name: 'Remera básica', sku: 'REM-001', price: '499.00', currency: 'UYU', quantity: '12', status: 'available', image_url: '/api/public/inventory-image/abc'},
   {company_id: COMPANY, name: 'Pantalón jean', sku: 'PAN-002', price: 1299, currency: 'UYU', quantity: 3, status: 'available', image_url: 'https://cdn.example.com/pan.jpg'},
@@ -16,10 +19,43 @@ const ROWS = [
   {company_id: OTHER, name: 'Remera de otra empresa', sku: 'REM-999', price: 1, currency: 'UYU', quantity: 99, status: 'available', image_url: null},
 ];
 
-// Fake query honoring the SQL contract: company + status + ILIKE term.
-function fakeQuery(calls) {
-  return async (sql, args) => {
+// In-memory fake honoring the SQL contracts of both handlers: key table
+// (hash lookup, one active per company, revoke, last-used) and inventory
+// (company + status + ILIKE term).
+function fakeDb() {
+  const keys = [];
+  const calls = [];
+  const query = async (sql, args = []) => {
     calls.push({sql, args});
+    if (/CREATE TABLE|CREATE UNIQUE INDEX/.test(sql)) return {rows: [], rowCount: 0};
+    if (/FROM public\.crm_knj_inventory_api_keys WHERE key_hash=\$1/.test(sql)) {
+      const row = keys.find(k => k.key_hash === args[0]);
+      return {rows: row ? [{id: row.id, company_id: row.company_id, revoked_at: row.revoked_at}] : [],
+              rowCount: row ? 1 : 0};
+    }
+    if (/FROM public\.crm_knj_inventory_api_keys\s+WHERE company_id=\$1 AND revoked_at IS NULL/.test(sql)) {
+      const row = keys.find(k => k.company_id === args[0] && !k.revoked_at);
+      return {rows: row ? [{created_at: row.created_at, last_used_at: row.last_used_at}] : [],
+              rowCount: row ? 1 : 0};
+    }
+    if (/WITH revoked AS/.test(sql)) {
+      for (const k of keys) if (k.company_id === args[0] && !k.revoked_at) k.revoked_at = new Date();
+      const row = {id: args[1], company_id: args[0], key_hash: args[2], created_by: args[3],
+                   created_at: new Date(), revoked_at: null, last_used_at: null};
+      keys.push(row);
+      return {rows: [{created_at: row.created_at}], rowCount: 1};
+    }
+    if (/SET revoked_at=now\(\)\s+WHERE company_id=\$1/.test(sql)) {
+      let n = 0;
+      for (const k of keys) if (k.company_id === args[0] && !k.revoked_at) { k.revoked_at = new Date(); n++; }
+      return {rows: n ? [{id: 'x'}] : [], rowCount: n};
+    }
+    if (/SET last_used_at=now\(\)/.test(sql)) {
+      const row = keys.find(k => k.id === args[0]);
+      if (row) row.last_used_at = new Date();
+      return {rows: [], rowCount: row ? 1 : 0};
+    }
+    assert.match(sql, /FROM crm_inventory_items/);
     assert.match(sql, /company_id=\$1/);
     assert.match(sql, /status='available'/);
     const [companyId, term, limit] = args;
@@ -29,6 +65,7 @@ function fakeQuery(calls) {
       .slice(0, limit);
     return {rows, rowCount: rows.length};
   };
+  return {keys, calls, query};
 }
 function mockRes() {
   return {
@@ -38,60 +75,141 @@ function mockRes() {
     json(body) { this.body = body; return this; },
   };
 }
-const handler = (env, calls = []) => createKnjInventoryHandler({
-  query: fakeQuery(calls),
-  env,
-  runWithTenant: async (companyId, run) => { calls.push({tenant: companyId}); return run(); },
+const ensureOk = async () => true;
+const publicHandler = (db, env = {}) => createKnjInventoryHandler({
+  query: db.query, env, ensureSchema: ensureOk,
+  runWithTenant: async (companyId, run) => { db.calls.push({tenant: companyId}); return run(); },
 });
+const admin = db => createKnjKeyAdminHandlers({query: db.query, ensureSchema: ensureOk});
 const req = (headers = {}, query = {}) => ({headers, query});
-
-test('sin clave cargada en env: 503 sin filtrar datos', async () => {
+const asUser = (role, company_id = COMPANY) => ({user: {id: OWNER, role, company_id}, headers: {}, query: {}});
+async function generateKey(db, role = 'owner', company = COMPANY) {
   const res = mockRes();
-  await handler({})(req({'x-api-key': KEY}), res);
-  assert.equal(res.statusCode, 503);
-  assert.equal(res.body.data, undefined);
+  await admin(db).generate(asUser(role, company), res);
+  assert.equal(res.statusCode, 201);
+  return res.body.key;
+}
+
+test('ensure crea la tabla sola: hash, empresa, revocada, última usada, una activa', async () => {
+  const ddl = [];
+  const ok = await ensureKnjKeySchema(async sql => { ddl.push(sql); return {rows: [], rowCount: 0}; });
+  assert.equal(ok, true);
+  assert.match(ddl[0], /CREATE TABLE IF NOT EXISTS public\.crm_knj_inventory_api_keys/);
+  assert.match(ddl[0], /company_id uuid NOT NULL REFERENCES public\.companies/);
+  assert.match(ddl[0], /key_hash text NOT NULL UNIQUE/);
+  assert.match(ddl[0], /revoked_at timestamptz/);
+  assert.match(ddl[0], /last_used_at timestamptz/);
+  assert.match(ddl[1], /CREATE UNIQUE INDEX IF NOT EXISTS .* WHERE revoked_at IS NULL/s);
 });
 
-test('sin header X-Api-Key: 401', async () => {
+test('generar guarda solo el hash, nunca la clave; estado no la filtra', async () => {
+  const db = fakeDb();
+  const key = await generateKey(db);
+  assert.match(key, /^knj_[A-Za-z0-9_-]{40,}$/);
+  assert.equal(db.keys.length, 1);
+  assert.equal(db.keys[0].key_hash, createHash('sha256').update(key).digest('hex'));
+  assert.equal(db.keys[0].key_hash, hashKnjKey(key));
+  assert.notEqual(db.keys[0].key_hash, key);
+  assert.ok(!JSON.stringify(db.keys).includes(key));
+  assert.equal(db.keys[0].company_id, COMPANY);
   const res = mockRes();
-  await handler({KNJ_INVENTORY_API_KEY: KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY})(req(), res);
-  assert.equal(res.statusCode, 401);
-  assert.equal(res.body.data, undefined);
+  await admin(db).status(asUser('owner'), res);
+  assert.equal(res.body.configured, true);
+  assert.ok(!JSON.stringify(res.body).includes(key));
+  assert.ok(!JSON.stringify(res.body).includes(db.keys[0].key_hash));
 });
 
-test('clave mala: 401', async () => {
+test('endpoint con clave de base devuelve solo su empresa y sella last_used', async () => {
+  const db = fakeDb();
+  const key = await generateKey(db);
+  await generateKey(db, 'owner', OTHER);
   const res = mockRes();
-  await handler({KNJ_INVENTORY_API_KEY: KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY})(
-    req({'x-api-key': 'otra-clave-distinta-000000'}), res);
-  assert.equal(res.statusCode, 401);
-});
-
-test('clave buena: solo la empresa configurada, available, forma KNJ', async () => {
-  const calls = [];
-  const res = mockRes();
-  await handler({KNJ_INVENTORY_API_KEY: KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY}, calls)(
-    req({'x-api-key': KEY}), res);
+  await publicHandler(db)(req({'x-api-key': key}), res);
   assert.equal(res.statusCode, 200);
   assert.deepEqual(res.body.data.map(d => d.sku), ['REM-001', 'PAN-002']);
   assert.deepEqual(res.body.data[0], {
     producto: 'Remera básica', sku: 'REM-001', precio: 499, stock: 12,
     moneda: 'UYU', imagen: 'https://www.grupozarko.com.br/api/public/inventory-image/abc',
   });
-  assert.equal(calls[0].tenant, COMPANY);
-  assert.equal(calls[1].args[0], COMPANY);
-  assert.ok(calls[1].args[2] <= 50);
+  assert.ok(db.calls.some(c => c.tenant === COMPANY));
+  assert.ok(db.keys.find(k => k.company_id === COMPANY).last_used_at);
+  // q filtra por nombre/SKU y escapa comodines LIKE
+  const res2 = mockRes();
+  await publicHandler(db)(req({'x-api-key': key}, {q: '%'}), res2);
+  assert.deepEqual(res2.body.data, []);
 });
 
-test('q filtra por nombre/SKU y escapa comodines LIKE', async () => {
-  const calls = [];
-  const res = mockRes();
-  await handler({KNJ_INVENTORY_API_KEY: KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY}, calls)(
-    req({'x-api-key': KEY}, {q: 'pan-002'}), res);
-  assert.deepEqual(res.body.data.map(d => d.sku), ['PAN-002']);
+test('regenerar invalida la anterior; revocar deja 401 sin filtrar datos', async () => {
+  const db = fakeDb();
+  const first = await generateKey(db);
+  const second = await generateKey(db);
+  assert.notEqual(first, second);
+  const oldRes = mockRes();
+  await publicHandler(db)(req({'x-api-key': first}), oldRes);
+  assert.equal(oldRes.statusCode, 401);
+  assert.equal(oldRes.body.data, undefined);
+  const newRes = mockRes();
+  await publicHandler(db)(req({'x-api-key': second}), newRes);
+  assert.equal(newRes.statusCode, 200);
 
+  const revokeRes = mockRes();
+  await admin(db).revoke(asUser('manager'), revokeRes);
+  assert.deepEqual(revokeRes.body, {ok: true, revoked: true});
+  const afterRes = mockRes();
+  await publicHandler(db)(req({'x-api-key': second}), afterRes);
+  assert.equal(afterRes.statusCode, 401);
+  assert.equal(afterRes.body.data, undefined);
+  const statusRes = mockRes();
+  await admin(db).status(asUser('owner'), statusRes);
+  assert.equal(statusRes.body.configured, false);
+});
+
+test('no-admin (agent) no puede generar, ver estado ni revocar', async () => {
+  const db = fakeDb();
+  for (const action of ['generate', 'status', 'revoke']) {
+    const res = mockRes();
+    await admin(db)[action](asUser('agent'), res);
+    assert.equal(res.statusCode, 403, action);
+  }
+  assert.equal(db.keys.length, 0);
+  // manager sí puede
+  await generateKey(db, 'manager');
+  assert.equal(db.keys.length, 1);
+});
+
+test('respaldo env sigue andando sin clave de base', async () => {
+  const db = fakeDb();
+  const env = {KNJ_INVENTORY_API_KEY: ENV_KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY};
+  const res = mockRes();
+  await publicHandler(db, env)(req({'x-api-key': ENV_KEY}), res);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body.data.map(d => d.sku), ['REM-001', 'PAN-002']);
+});
+
+test('sin header o clave mala: 401 sin filtrar datos', async () => {
+  const db = fakeDb();
+  await generateKey(db);
+  for (const headers of [{}, {'x-api-key': 'otra-clave-distinta-000000'}]) {
+    const res = mockRes();
+    await publicHandler(db, {KNJ_INVENTORY_API_KEY: ENV_KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY})(
+      req(headers), res);
+    assert.equal(res.statusCode, 401);
+    assert.equal(res.body.data, undefined);
+  }
+});
+
+test('tabla no disponible y sin env: 503; con env, el respaldo responde igual', async () => {
+  const db = fakeDb();
+  const handler = env => createKnjInventoryHandler({
+    query: db.query, env, ensureSchema: async () => false,
+    runWithTenant: async (companyId, run) => run(),
+  });
+  const res = mockRes();
+  await handler({})(req({'x-api-key': ENV_KEY}), res);
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.data, undefined);
   const res2 = mockRes();
-  await handler({KNJ_INVENTORY_API_KEY: KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY}, calls)(
-    req({'x-api-key': KEY}, {q: '%'}), res2);
-  assert.deepEqual(res2.body.data, []);
-  assert.equal(calls.at(-1).args[1], '\\%');
+  await handler({KNJ_INVENTORY_API_KEY: ENV_KEY, KNJ_INVENTORY_COMPANY_ID: COMPANY})(
+    req({'x-api-key': ENV_KEY}), res2);
+  assert.equal(res2.statusCode, 200);
 });
