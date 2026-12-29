@@ -113,3 +113,15 @@ test('panel: «copiada» solo en la rama verificada; si no, mensaje exacto y sel
   assert.match(panel, /result\.verified\)\{setKnjMsg\(knjT\.copied/);
   assert.match(panel, /else\{setKnjMsg\(knjT\.copyUnverified\)/);
 });
+
+// Regresión 2026-12-29: con clave activa, Regenerar/Revogar no hacían nada
+// visible: ambos dependían de window.confirm, que Chrome puede suprimir
+// («impedir diálogos adicionales») devolviendo false sin mostrar nada, y el
+// botón no daba feedback. La confirmación debe ser en el panel, con estado
+// «Trabajando…» y error exacto en el mensaje KNJ.
+test('Regenerar/Revocar confirman en el panel, sin window.confirm', () => {
+  const src = readFileSync(new URL('../src/inventory.jsx', import.meta.url), 'utf8');
+  assert.ok(!src.includes('window.confirm(knjT'), 'no debe depender de window.confirm');
+  assert.ok(src.includes("setKnjConfirm('regen')") && src.includes("setKnjConfirm('revoke')"));
+  assert.ok(src.includes('knjT.working') && src.includes("setKnjMsg('⚠ '+e.message)"));
+});
