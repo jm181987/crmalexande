@@ -156,6 +156,14 @@ const manager=(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'
 const managerOrAction=key=>(req,res,next)=>req.user.role==='owner'||req.user.role==='manager'||req.actionPermissions?.[key]===true?next():res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:key});
 const ownerOrAction=key=>(req,res,next)=>req.user.role==='owner'||req.actionPermissions?.[key]===true?next():res.status(403).json({error:'Forbidden',code:'USER_ACTION_PERMISSION_DENIED',permission:key});
 const owner=(req,res,next)=>req.user.role==='owner'?next():res.status(403).json({error:'Forbidden'});
+// KNJ read-only inventory (X-Api-Key, no JWT): panel key per company
+// (Stock -> Conexión KNJ) with env fallback. MUST register before every
+// router mounted on /api with r.use(auth) (modules.js, ai-reception.js,
+// inventory.js): those run auth for every /api path, matched or not, so a
+// late registration never sees the server-to-server call — it answered
+// 401 SESSION_REQUIRED to the correct panel key (live bug 2026-12-29,
+// huella coincidente en CRM y KNJ, último uso nunca registrado).
+registerKnjInventoryApi(app,{auth});
 registerAgentAreaRoutes(app,{auth,manager:managerOrAction('settings.areas'),query,asyncRoute});
 registerHumanTakeoverRoutes(app,{auth,query,asyncRoute,
  onRelease:req=>reactivateConversation({companyId:req.user.company_id,conversationId:req.params.id,user:req.user,trigger:'manual',force:true},query)});
@@ -1119,10 +1127,6 @@ registerBuilderbot(app,auth);
 registerKnjproAdmin(app,auth);
 registerKnjproSend(app,auth);
 registerAiReceptionRoutes(app,auth);
-// KNJ read-only inventory (X-Api-Key, no JWT): panel key per company
-// (Stock -> Conexión KNJ) with env fallback. Registered before the
-// inventory router so /api/inventory/knj-key is not captured by :id.
-registerKnjInventoryApi(app,{auth});
 registerInventoryRoutes(app,auth);
 app.use('/api',(req,res)=>res.status(404).json({error:'API route not found'}));
 if(process.env.NODE_ENV==='production'){
