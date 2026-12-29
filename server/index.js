@@ -19,6 +19,7 @@ import {registerBranding} from './branding.js';
 import {registerModuleRoutes} from './modules.js';
 import {registerAiReceptionRoutes} from './ai-reception.js';
 import {registerInventoryRoutes} from './inventory.js';
+import {registerKnjInventoryApi} from './knj-inventory-api.js';
 import {registerEvolutionInstances,createEvolutionInstanceForCompany,removeEvolutionInstance} from './evolution-instances.js';
 import {registerCampaignDelivery} from './campaign-delivery.js';
 import {dispatchCampaignBatch} from './campaign-worker.js';
@@ -1119,6 +1120,8 @@ registerKnjproAdmin(app,auth);
 registerKnjproSend(app,auth);
 registerAiReceptionRoutes(app,auth);
 registerInventoryRoutes(app,auth);
+// KNJ read-only inventory (X-Api-Key, no JWT): company fixed by env.
+registerKnjInventoryApi(app);
 app.use('/api',(req,res)=>res.status(404).json({error:'API route not found'}));
 if(process.env.NODE_ENV==='production'){
  const dist=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../dist');
