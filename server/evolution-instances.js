@@ -292,7 +292,7 @@ export function registerEvolutionInstances(app,auth){
   if(!mediaUuid(req.params.id))return res.sendStatus(404);
   if(!mediaAuthorized(req,'chat'))return res.sendStatus(404);
   const x=await query('SELECT * FROM public.crm_public_chat_media($1)',[req.params.id]);if(!x.rowCount)return res.sendStatus(404);
-  const m=x.rows[0];res.set('Content-Type',m.mime);res.set('Content-Disposition','inline; filename="'+m.filename.replace(/[^a-zA-Z0-9._-]/g,'_')+'"');res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control',process.env.CRM_MEDIA_REQUIRE_SIGNATURE==='true'?'private,no-store':'public,max-age=86400');res.send(m.content);
+  const m=x.rows[0];res.set('Content-Type',m.mime);res.set('Content-Disposition','inline; filename="'+m.filename.replace(/[^a-zA-Z0-9._-]/g,'_')+'"');res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private,no-store');res.set('X-Robots-Tag','noindex,nofollow');res.send(m.content);
  }));
  app.get('/api/conversations/:id/media/:mediaId',auth,safe(async(req,res)=>{
   if(!mediaUuid(req.params.id)||!mediaUuid(req.params.mediaId))return res.sendStatus(404);
