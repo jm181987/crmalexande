@@ -9,10 +9,21 @@ const translations = read('public/legal-translations.js');
 
 test('1-4: política visible con finalidad, IA y subprocesadores (es/pt)', () => {
   for (const s of ['Política de privacidad', 'Finalidad', 'ZARKO CRM IA', 'KNJ BOT CLOUD',
-    'Meta Platforms', 'SendGrid', 'Telegram', 'persona física', 'Jorge Marquez'])
+    'Meta Platforms', 'SendGrid', 'Telegram', 'persona física',
+    'MAIKO ALEXANDRE DE MELLO DA CUNHA'])
     assert.ok(legal.includes(s), s);
-  for (const s of ['Política de privacidade', 'Finalidade', 'pessoa física', 'suboperadores'])
+  for (const s of ['Política de privacidade', 'Finalidade', 'pessoa física', 'suboperadores',
+    'MAIKO ALEXANDRE DE MELLO DA CUNHA'])
     assert.ok(translations.includes(s), s);
+  // Operador persona física identificado con CPF y dirección, sin mencionar a Jorge
+  assert.match(legal, /CPF \d{3}\.\d{3}\.\d{3}-\d{2}/);
+  assert.match(translations, /CPF \d{3}\.\d{3}\.\d{3}-\d{2}/);
+  for (const f of ['public/legal.html', 'public/legal/privacidad.html',
+    'public/legal/terminos.html', 'public/legal/datos.html',
+    'public/legal/contacto-legal.html', 'public/legal/cookies.html',
+    'public/legal/seguridad.html', 'public/legal-translations.js',
+    'public/legal-i18n.js', 'public/landing-reference.html', 'public/landing-i18n.js'])
+    assert.ok(!/Jorge|Marquez/.test(read(f)), f);
   assert.ok(!legal.includes('KNJ IA'));
   assert.ok(read('src/main.jsx').includes('/legal/privacidad.html')); // login enlaza
   assert.ok(read('public/landing-reference.html').includes('/legal/privacidad.html')); // footer
