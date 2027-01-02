@@ -1,4 +1,5 @@
 import {registerDashboardPdf} from './dashboard-pdf.js';
+import {registerCompanyData} from './company-data.js';
 import {registerBuilderbot,registerBuilderbotWebhook} from './builderbot.js';
 import {registerKnjproAdmin} from './knjpro-admin.js';
 import {registerKnjproWebhook,registerKnjproSend,syncCrmAppointmentToKnj} from './knjpro-messaging.js';
@@ -1120,6 +1121,7 @@ registerUnsubscribe(app);
 registerCampaignDelivery(app,auth);
 registerModuleRoutes(app,auth);
 registerDashboardPdf(app,auth);
+registerCompanyData(app,{auth,owner,query,asyncRoute,notify:notifyTelegram});
 registerEmailImageRoutes(app,auth);
 registerSendgridSettings(app,auth);
 registerTelegramSettings(app,auth);
