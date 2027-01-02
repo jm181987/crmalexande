@@ -12,7 +12,7 @@ import{LayoutDashboard,MessagesSquare,ContactRound,KanbanSquare,CalendarDays,Che
 import './style.css';
 import Modules from './modules.jsx';
 import EvolutionPanel from './evolution-panel.jsx';
-import KnjproPanel from './knjpro-panel.jsx';
+import KnjproPanel from './knjpro-panel.jsx'; import WhatsappOfficialPanel from './whatsapp-official-panel.jsx';
 import ModuleHelp from './module-help.jsx';
 import Landing from './landing.jsx';
 import BrandingSettings from './branding-settings.jsx';
@@ -885,7 +885,7 @@ function SettingsPage({t,user,error,reload,actionPermissions,lang:langProp}){
  {tab==='integrations'&&!globalAdmin&&canBots&&<WhatsAppProviderSelector user={user} error={reportModuleError} lang={lang} actionPermissions={actionPermissions}/>}
  {tab==='integrations'&&!globalAdmin&&<section className="settings-section"><p>{lang==='pt'?'Configurações protegidas. Você pode conectar o WhatsApp pelo QR.':lang==='en'?'Settings are protected. You can connect WhatsApp using the QR code.':'Configuraciones protegidas. Podés conectar WhatsApp mediante el QR.'}</p><EvolutionPanel user={user} lang={lang} error={reportModuleError} readOnly={user.role==='agent'&&actionPermissions?.['settings.bots']!==true} actionPermissions={actionPermissions}/></section>}
  {tab==='integrations'&&globalAdmin&&<section className="settings-section"><div className="settings-section-heading"><h3>{copy.connections}</h3><p>{copy.connectionsHelp}</p></div><WhatsAppProviderSelector user={user} error={reportModuleError} lang={lang}/><Modules page="integrations" user={user} lang={lang} error={reportModuleError}/></section>}
- {tab==='integrations'&&user.role==='owner'&&<KnjproPanel key={String(user.id)+':'+String(user.company_id)} lang={lang} companyName={user.company_name}/>}
+ {tab==='integrations'&&user.role==='owner'&&<KnjproPanel key={String(user.id)+':'+String(user.company_id)} lang={lang} companyName={user.company_name}/>} {tab==='integrations'&&user.role==='owner'&&<WhatsappOfficialPanel key={'waof:'+String(user.id)+':'+String(user.company_id)} lang={lang}/>}
  {globalAdmin&&tab==='operations'&&<section className="settings-section"><div className="settings-section-heading"><h3>{copy.operations}</h3><p>{copy.secure}</p></div><div className="panel" style={{padding:20}}>
  {user.role==='agent'?<p>{copy.restricted}</p>:status?<div className="table-scroll"><table><tbody>{checks.map((key,i)=><tr key={key}><td>{copy.labels[i]}</td><td>{status[key]?copy.configured:copy.pending}</td></tr>)}</tbody></table></div>:<p>{copy.unavailable}</p>}
  <p>{copy.scheduler}</p></div></section>}

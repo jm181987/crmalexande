@@ -190,6 +190,27 @@ export function createKnjproClient({ token, fetchImpl = globalThis.fetch,
     getWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook'),
     setWebhook: (instanceId, webhook) => request('/instances/' + id(instanceId) + '/webhook', {method: 'PUT', body: validateWebhookConfig(webhook)}),
     deleteWebhook: instanceId => request('/instances/' + id(instanceId) + '/webhook', {method: 'DELETE'}),
+    // Official WhatsApp channel (Meta Cloud API) for this instance,
+    // configured from Zarko (owner only, see server/knjpro-admin.js).
+    // Contract with knj-bot-cloud:
+    //   GET  /instances/{id}/whatsapp-channel
+    //   POST /instances/{id}/whatsapp-channel/official {access_token,
+    //        phone_number_id, waba_id?, app_secret?, paste_all?}
+    //   POST /instances/{id}/whatsapp-channel/test
+    //   POST /instances/{id}/whatsapp-channel/disconnect
+    // All answer the same channel shape; the Meta access token is only
+    // ever sent to KNJ in the official POST body, never stored in Zarko.
+    whatsappChannel: instanceId =>
+      request('/instances/' + id(instanceId) + '/whatsapp-channel'),
+    connectWhatsappOfficial: (instanceId, body) => request(
+      '/instances/' + id(instanceId) + '/whatsapp-channel/official',
+      {method: 'POST', body: validateWhatsappOfficial(body)}),
+    testWhatsappChannel: instanceId => request(
+      '/instances/' + id(instanceId) + '/whatsapp-channel/test',
+      {method: 'POST', body: {}}),
+    disconnectWhatsappChannel: instanceId => request(
+      '/instances/' + id(instanceId) + '/whatsapp-channel/disconnect',
+      {method: 'POST', body: {}}),
     // Agenda sync CRM -> KNJ: idempotent upsert keyed by the CRM
     // appointment id. A CRM delete pushes the same PUT with
     // status:'cancelled' (never an HTTP DELETE) so KNJ keeps the
@@ -965,4 +986,77 @@ export async function fetchKnjproOptions(client) {
   // token itself) never leave the backend.
   return {...normalized, ...detectKnjproKeyScope(normalized,
     permissions.status === 'fulfilled' ? permissions.value : null)};
+}
+
+// --- Official WhatsApp channel (Meta Cloud API) ---------------------------
+// Minimal fields by design: access_token + phone_number_id, or one
+// paste_all box with everything copied from Meta (KNJ extracts the
+// values). waba_id/app_secret stay optional. Unknown fields are dropped,
+// so nothing extra (and no token copy) is ever forwarded or kept.
+export function validateWhatsappOfficial(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new TypeError('Invalid whatsapp official config');
+  const text = (value, max, field) => {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string' || value.trim().length > max)
+      throw new TypeError('Invalid ' + field);
+    return value.trim();
+  };
+  const numericId = (value, field) => {
+    const v = text(value === undefined || value === null ? value : String(value), 25, field);
+    if (v === null) return null;
+    if (!/^\d{5,25}$/.test(v)) throw new TypeError('Invalid ' + field);
+    return v;
+  };
+  const out = {};
+  const pasteAll = text(body.paste_all, 4000, 'paste_all');
+  const accessToken = text(body.access_token, 2000, 'access_token');
+  const phoneNumberId = numericId(body.phone_number_id, 'phone_number_id');
+  const wabaId = numericId(body.waba_id, 'waba_id');
+  const appSecret = text(body.app_secret, 512, 'app_secret');
+  if (pasteAll) out.paste_all = pasteAll;
+  if (accessToken) {
+    if (accessToken.length < 20 || /\s/.test(accessToken))
+      throw new TypeError('Invalid access_token');
+    out.access_token = accessToken;
+  }
+  if (phoneNumberId) out.phone_number_id = phoneNumberId;
+  if (wabaId) out.waba_id = wabaId;
+  if (appSecret) out.app_secret = appSecret;
+  // Either the paste-all box, or both required fields. A lone token or a
+  // lone number ID can never connect: say so instead of sending a
+  // half-config to KNJ.
+  if (!out.paste_all && !(out.access_token && out.phone_number_id))
+    throw new TypeError('Missing access_token or phone_number_id');
+  return out;
+}
+
+// Whitelist the channel shape KNJ returns before it reaches the browser:
+// provider/connected/verified identity/last test+error/webhook data only.
+// Even if KNJ ever echoed a credential, it cannot pass through here.
+export function normalizeWhatsappChannel(payload) {
+  const raw = payload?.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+    ? payload.data : (payload && typeof payload === 'object' ? payload : {});
+  const str = (value, max = 300) =>
+    typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null;
+  const provider = ['baileys', 'official'].includes(String(raw.provider || '').toLowerCase())
+    ? String(raw.provider).toLowerCase() : null;
+  let lastError = null;
+  if (typeof raw.last_error === 'string' && raw.last_error.trim())
+    lastError = {code: null, message: raw.last_error.trim().slice(0, 300)};
+  else if (raw.last_error && typeof raw.last_error === 'object')
+    lastError = {code: str(raw.last_error.code, 64), message: str(raw.last_error.message)};
+  if (lastError && !lastError.code && !lastError.message) lastError = null;
+  const webhookUrl = str(raw.webhook_url, 500);
+  return {
+    provider,
+    connected: raw.connected === true,
+    verified_number: str(raw.verified_number, 40),
+    verified_name: str(raw.verified_name, 120),
+    last_test_at: str(raw.last_test_at, 40),
+    last_error: lastError,
+    webhook_url: webhookUrl && /^https:\/\/[^\s<>]+$/.test(webhookUrl) ? webhookUrl : null,
+    verify_token: str(raw.verify_token, 200),
+    has_credentials: raw.has_credentials === true
+  };
 }
