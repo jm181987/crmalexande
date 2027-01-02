@@ -1,6 +1,6 @@
 import {createHash, randomBytes} from 'node:crypto';
 import {query} from './db.js';
-import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, KNJ_WEBHOOK_EVENTS, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection} from './knjpro.js';
+import {createKnjproClient, validateSettingsPatch, validateConfig, validateWebhookConfig, KNJ_WEBHOOK_EVENTS, filterKnjproInstances, knjproInstanceState, fetchKnjproOptions, validateKnjproSelection, validateWhatsappOfficial, normalizeWhatsappChannel} from './knjpro.js';
 import {invalidateConversationList} from './conversation-queries.js';
 import {
   knjproCompanyConfig, knjproMessagingReady, knjproWebhookReady,
@@ -589,6 +589,91 @@ export function registerKnjproAdmin(app, auth, deps = {}) {
     invalidateConversationList(req.user.company_id);
     res.json({ok: true, ...result});
   });
+
+  // Official WhatsApp channel (Meta Cloud API), configured from Zarko.
+  // Owner only (configGuard: manager/agent get 403 here and the panel is
+  // not rendered for them; support mode only for a verified platform
+  // admin, audited). Reuses the KNJ credential this company already
+  // saved for messaging (crm_knjpro_settings: encrypted token +
+  // instance_id) server-to-server; the Meta access token travels from
+  // the form to this server and straight to KNJ, is never stored in
+  // Zarko, never logged and never returned (normalizeWhatsappChannel
+  // whitelists the response). Missing KNJ config and an unreachable KNJ
+  // are explicit states the panel can act on, not generic errors.
+  async function whatsappChannelTarget(req, res, {write = false} = {}) {
+    const notConfigured = reason => {
+      res.status(write ? 503 : 200).json({state: 'not_configured', reason,
+        code: 'knjpro_not_configured', provider: null, connected: false,
+        has_credentials: false,
+        error: 'Falta configurar KNJ para esta empresa antes de usar el WhatsApp oficial.'});
+      return null;
+    };
+    if (!serverEnabled()) return notConfigured('knjpro_disabled');
+    const cfg = await companyConfig(req.user.company_id).catch(() => null);
+    if (!cfg || !cfg.enabled) return notConfigured('company_disabled');
+    if (!cfg.token) return notConfigured('missing_token');
+    if (!NUM.test(cfg.instance_id || '')) return notConfigured('missing_instance');
+    return {...cfg, client: createClient({token: cfg.token})};
+  }
+  async function whatsappChannelCall(req, res, run, auditAction = null, write = false) {
+    const c = await whatsappChannelTarget(req, res, {write});
+    if (!c) return;
+    try {
+      const remote = await run(c);
+      const channel = normalizeWhatsappChannel(remote);
+      if (auditAction) await recordAudit(req, {action: auditAction,
+        knj_company_id: c.knj_company_id || null, bot_id: c.bot_id || null,
+        instance_id: c.instance_id || null, knj_company_name: c.knj_company_name || null,
+        bot_name: c.bot_name || null, key_scope: c.key_scope || 'unknown',
+        enabled: true, token_replaced: false,
+        provider: channel.provider}).catch(() => false);
+      res.json({state: 'ok', ...channel});
+    } catch (err) {
+      if (err instanceof TypeError)
+        return res.status(400).json({state: 'invalid', code: 'invalid_input',
+          error: err.message});
+      if (err?.status === 429 || err?.code === 'knjpro_rate_limited')
+        return res.status(429).json({state: 'error', code: 'RATE_LIMITED',
+          retry_after: err.retryAfter ?? null,
+          error: 'Demasiadas solicitudes seguidas a KNJ. Esperá unos segundos y reintentá.'});
+      if (err?.status === 401 || err?.status === 403)
+        return res.status(502).json({state: 'error', code: 'knj_unauthorized',
+          error: 'KNJ rechazó la credencial guardada para esta empresa. Revisá la conexión KNJ de arriba.'});
+      if (err?.status === 404)
+        return res.status(502).json({state: 'error', code: 'knj_channel_unavailable',
+          error: 'KNJ no encontró la instancia o todavía no tiene disponible el canal oficial.'});
+      if (err?.status === 400 || err?.status === 422)
+        return res.status(422).json({state: 'error',
+          code: err.knjCode || 'knj_rejected',
+          error: 'KNJ no aceptó los datos de Meta. Revisá el paso 2 y reintentá.'});
+      // No HTTP status = KNJ did not answer at all (network/timeout/DNS),
+      // and 5xx = KNJ answered broken: both are "sin conexión con KNJ"
+      // for the owner, with a retry, never a bare failure.
+      return res.status(502).json({state: 'knj_unreachable',
+        code: 'knj_unreachable',
+        error: 'Sin conexión con KNJ en este momento. Reintentá en unos segundos; si sigue, avisá a soporte KNJ.'});
+    }
+  }
+  route('get', '/whatsapp-channel', async (req, res) => {
+    await whatsappChannelCall(req, res, c => c.client.whatsappChannel(c.instance_id));
+  }, configGuard);
+  route('post', '/whatsapp-channel/official', async (req, res) => {
+    // Validate (and drop unknown fields) before anything leaves Zarko;
+    // a TypeError here answers 400 with the field name only, no values.
+    const body = validateWhatsappOfficial(req.body);
+    await whatsappChannelCall(req, res,
+      c => c.client.connectWhatsappOfficial(c.instance_id, body),
+      'whatsapp_official_connect', true);
+  }, configGuard);
+  route('post', '/whatsapp-channel/test', async (req, res) => {
+    await whatsappChannelCall(req, res, c => c.client.testWhatsappChannel(c.instance_id), null, true);
+  }, configGuard);
+  route('post', '/whatsapp-channel/disconnect', async (req, res) => {
+    if (req.body?.confirm !== true) throw new TypeError('Explicit confirmation required');
+    await whatsappChannelCall(req, res,
+      c => c.client.disconnectWhatsappChannel(c.instance_id),
+      'whatsapp_channel_disconnect', true);
+  }, configGuard);
   route('get', '/conversations', async (req, res) => {
     const c = await configured(req, res); if (!c) return;
     res.json(await c.client.listConversations(c.instance_id, {limit: 50}));
